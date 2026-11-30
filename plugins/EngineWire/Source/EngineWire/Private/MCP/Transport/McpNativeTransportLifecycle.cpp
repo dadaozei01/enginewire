@@ -1,4 +1,5 @@
 #include "MCP/Transport/McpNativeTransportPrivate.h"
+#include "MCP/Transport/McpInstanceRegistry.h"
 #include "Interfaces/IPluginManager.h"
 
 DEFINE_LOG_CATEGORY(LogMcpNativeTransport);
@@ -17,7 +18,7 @@ FMcpNativeTransport::~FMcpNativeTransport()
 
 bool FMcpNativeTransport::Start(int32 Port, const FString& PluginDir, bool bLoadAllTools,
 	const FString& InUserInstructions, const FString& InListenHost,
-	bool bInAllowNonLoopback)
+	bool bInAllowNonLoopback, bool bInAllowPortFallback)
 {
 	if (Port <= 0 || Port > 65535)
 	{
@@ -26,7 +27,9 @@ bool FMcpNativeTransport::Start(int32 Port, const FString& PluginDir, bool bLoad
 		return false;
 	}
 
+	ConfiguredPort = Port;
 	ListenPort = Port;
+	bAllowPortFallback = bInAllowPortFallback;
 	UserInstructions = InUserInstructions;
 	bAllowNonLoopback = bInAllowNonLoopback;
 
@@ -151,8 +154,24 @@ bool FMcpNativeTransport::Start(int32 Port, const FString& PluginDir, bool bLoad
 	// Seed the game-thread heartbeat at start-up so a startup modal (restore packages after a kill)
 	// is reported as EDITOR_BLOCKED instead of queueing requests forever (dogfood #79).
 	LastGameThreadHeartbeat.store(FPlatformTime::Seconds());
-	UE_LOG(LogMcpNativeTransport, Log,
-		TEXT("Native MCP server started on http://%s:%d/mcp"), *ListenHost, Port);
+
+	EngineWire::FMcpInstanceMetadata Metadata;
+	Metadata.ListenHost = ListenHost;
+	Metadata.ListenPort = ListenPort;
+	Metadata.ConfiguredPort = ConfiguredPort;
+	RegisteredInstanceFiles = EngineWire::WriteMcpInstanceFiles(Metadata);
+
+	if (ListenPort != ConfiguredPort)
+	{
+		UE_LOG(LogMcpNativeTransport, Log,
+			TEXT("Native MCP server started on http://%s:%d/mcp (configured port %d was in use; fell back to %d)"),
+			*ListenHost, ListenPort, ConfiguredPort, ListenPort);
+	}
+	else
+	{
+		UE_LOG(LogMcpNativeTransport, Log,
+			TEXT("Native MCP server started on http://%s:%d/mcp"), *ListenHost, ListenPort);
+	}
 	return true;
 }
 
@@ -178,6 +197,7 @@ void FMcpNativeTransport::Stop()
 
 void FMcpNativeTransport::Shutdown()
 {
+	EngineWire::RemoveMcpInstanceFiles(RegisteredInstanceFiles);
 	Stop();  // Signal the accept thread
 
 	// Wait for accept thread to finish. Not Kill(true): it calls Stop() again.

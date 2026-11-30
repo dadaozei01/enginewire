@@ -76,20 +76,20 @@ uint32 FMcpNativeTransport::Run()
 		return FailBind(TEXT("Failed to get socket subsystem"));
 	}
 
-	ListenSocket = SocketSub->CreateSocket(NAME_Stream,
-		TEXT("McpNativeHTTPListenSocket"), FName());
-	if (!ListenSocket)
+	auto IsPortInUseError = [](ESocketErrors Err) -> bool
 	{
-		return FailBind(TEXT("Failed to create listen socket"));
-	}
-
-	ListenSocket->SetNonBlocking(false);
+#if PLATFORM_WINDOWS
+		// With SO_EXCLUSIVEADDRUSE on Windows, binding an occupied port can return
+		// WSAEACCES (SE_EACCES) in addition to WSAEADDRINUSE (SE_EADDRINUSE).
+		return Err == SE_EADDRINUSE || Err == SE_EACCES;
+#else
+		return Err == SE_EADDRINUSE;
+#endif
+	};
 
 	TSharedRef<FInternetAddr> BindAddr = SocketSub->CreateInternetAddr();
 	bool bIsValid = false;
 	BindAddr->SetIp(*ListenHost, bIsValid);
-	BindAddr->SetPort(ListenPort);
-
 	if (!bIsValid)
 	{
 		UE_LOG(LogMcpNativeTransport, Error,
@@ -97,18 +97,73 @@ uint32 FMcpNativeTransport::Run()
 		BindAddr->SetIp(TEXT("127.0.0.1"), bIsValid);
 	}
 
-	const FString Endpoint = BindAddr->ToString(true);
-	if (!EngineWire::ConfigureListenSocket(*ListenSocket))
+	const int32 MaxAttempts = bAllowPortFallback ? MaxPortFallbackAttempts : 1;
+	bool bBound = false;
+	for (int32 Attempt = 0; Attempt < MaxAttempts; ++Attempt)
 	{
-		return FailBind(FString::Printf(TEXT("HTTP listener could not configure socket for %s"), *Endpoint));
+		const int32 CandidatePort = ConfiguredPort + Attempt;
+		if (CandidatePort <= 0 || CandidatePort > 65535)
+		{
+			return FailBind(FString::Printf(
+				TEXT("HTTP listener port fallback exceeded valid port range starting from %d"), ConfiguredPort));
+		}
+
+		ListenSocket = SocketSub->CreateSocket(NAME_Stream,
+			TEXT("McpNativeHTTPListenSocket"), FName());
+		if (!ListenSocket)
+		{
+			return FailBind(TEXT("Failed to create listen socket"));
+		}
+
+		ListenSocket->SetNonBlocking(false);
+		BindAddr->SetPort(CandidatePort);
+		const FString Endpoint = BindAddr->ToString(true);
+
+		if (!EngineWire::ConfigureListenSocket(*ListenSocket))
+		{
+			return FailBind(FString::Printf(TEXT("HTTP listener could not configure socket for %s"), *Endpoint));
+		}
+
+		if (ListenSocket->Bind(*BindAddr))
+		{
+			if (ListenSocket->Listen(5))
+			{
+				ListenPort = CandidatePort;
+				bBound = true;
+				break;
+			}
+			const ESocketErrors ListenErr = SocketSub->GetLastErrorCode();
+			SocketSub->DestroySocket(ListenSocket);
+			ListenSocket = nullptr;
+			if (bAllowPortFallback && IsPortInUseError(ListenErr) && Attempt + 1 < MaxAttempts && CandidatePort + 1 <= 65535)
+			{
+				UE_LOG(LogMcpNativeTransport, Log,
+					TEXT("HTTP listener port %s is in use (err=%d); trying %d"),
+					*Endpoint, static_cast<int32>(ListenErr), CandidatePort + 1);
+				continue;
+			}
+			return FailBind(FString::Printf(
+				TEXT("HTTP listener failed to listen on %s (err=%d)"), *Endpoint, static_cast<int32>(ListenErr)));
+		}
+
+		const ESocketErrors BindErr = SocketSub->GetLastErrorCode();
+		SocketSub->DestroySocket(ListenSocket);
+		ListenSocket = nullptr;
+		if (bAllowPortFallback && IsPortInUseError(BindErr) && Attempt + 1 < MaxAttempts && CandidatePort + 1 <= 65535)
+		{
+			UE_LOG(LogMcpNativeTransport, Log,
+				TEXT("HTTP listener port %s is in use (err=%d); trying %d"),
+				*Endpoint, static_cast<int32>(BindErr), CandidatePort + 1);
+			continue;
+		}
+		return FailBind(FString::Printf(
+			TEXT("HTTP listener failed to bind to %s (err=%d)"), *Endpoint, static_cast<int32>(BindErr)));
 	}
-	if (!ListenSocket->Bind(*BindAddr))
+
+	if (!bBound)
 	{
-		return FailBind(FString::Printf(TEXT("HTTP listener failed to bind to %s"), *Endpoint));
-	}
-	if (!ListenSocket->Listen(5))
-	{
-		return FailBind(FString::Printf(TEXT("HTTP listener failed to listen on %s"), *Endpoint));
+		return FailBind(FString::Printf(
+			TEXT("HTTP listener exhausted %d fallback ports starting at %d"), MaxAttempts, ConfiguredPort));
 	}
 
 	// Signal Start() that bind/listen succeeded

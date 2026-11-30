@@ -42,7 +42,8 @@ public:
 	bool Start(int32 Port, const FString& PluginDir, bool bLoadAllTools = false,
 		const FString& InUserInstructions = TEXT(""),
 		const FString& InListenHost = TEXT("127.0.0.1"),
-		bool bInAllowNonLoopback = false);
+		bool bInAllowNonLoopback = false,
+		bool bInAllowPortFallback = true);
 
 	/** Shut down HTTP server, stop accept thread, close all SSE connections. */
 	void Shutdown();
@@ -50,6 +51,7 @@ public:
 	/** Status accessors for UI. */
 	bool IsRunning() const { return Thread != nullptr && !bStopping.load(); }
 	int32 GetListenPort() const { return ListenPort; }
+	int32 GetConfiguredPort() const { return ConfiguredPort; }
 	int32 GetActiveSessionCount() const;
 	/** Which tool groups are enabled: what gateway validation checks a script's steps against. */
 	const FMcpDynamicToolManager& GetToolManager() const { return ToolManager; }
@@ -279,6 +281,10 @@ private:
 	FMcpDynamicToolManager ToolManager;
 	FMcpTaskResults TaskResults;
 	int32 ListenPort = 0;
+	int32 ConfiguredPort = 0;
+	bool bAllowPortFallback = true;
+	static constexpr int32 MaxPortFallbackAttempts = 20;
+	TArray<FString> RegisteredInstanceFiles;
 
 	// Server identity & instructions (loaded from server-info.json + settings)
 	FString ServerName = TEXT("unreal-mcp");

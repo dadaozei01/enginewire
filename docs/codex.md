@@ -1,5 +1,21 @@
 # Codex 配置
 
+## 推荐：多工程自动发现 Bridge（免改端口）
+
+Native MCP HTTP 端口被占用时会自动向后顺延（例如 `3000 -> 3001`），并将本机运行实例写入 `%LOCALAPPDATA%\EngineWire\instances\instance-<PID>.json`（不含令牌）。使用本仓库的通用 stdio Bridge（需要 Node 18+），只需配置一次即可自动发现并切换多个 UE 工程：
+
+```toml
+[mcp_servers.unreal_engine]
+command = "C:/Program Files/nodejs/node.exe"
+args = ["D:/tools/enginewire/scripts/enginewire-bridge.cjs"]
+startup_timeout_sec = 30
+tool_timeout_sec = 120
+```
+
+只打开一个 UE 工程时自动连接；同时打开多个工程时，优先匹配当前工作目录，否则可通过内置工具 `enginewire_list_instances` 与 `enginewire_select_instance` 列出并切换目标工程。
+
+## 直连固定端口 HTTP（旧方式）
+
 原生 HTTP 本身不需要 Node。本仓库的动态请求头 helper 使用 Node 18+，从工程读取令牌，不保存副本。将下列绝对路径换成实际路径：
 
 ```toml

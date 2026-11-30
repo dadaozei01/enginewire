@@ -251,6 +251,7 @@ void UEngineWireSubsystem::StartNativeTransport()
     // editing committed ini — set MCP_NATIVE_PORT in the editor's environment. Falls
     // back to the NativeMCPPort project setting when the var is unset or invalid.
     int32 NativePort = Settings->NativeMCPPort;
+    bool bPortOverriddenByEnv = false;
     const FString EnvNativePort = FPlatformMisc::GetEnvironmentVariable(TEXT("MCP_NATIVE_PORT"));
     if (!EnvNativePort.IsEmpty())
     {
@@ -258,6 +259,7 @@ void UEngineWireSubsystem::StartNativeTransport()
         if (LexTryParseString(ParsedNativePort, *EnvNativePort) && ParsedNativePort > 0 && ParsedNativePort <= 65535)
         {
             NativePort = ParsedNativePort;
+            bPortOverriddenByEnv = true;
             UE_LOG(
                 LogEngineWireSubsystem,
                 Log,
@@ -283,7 +285,8 @@ void UEngineWireSubsystem::StartNativeTransport()
             Settings->bLoadAllToolsOnStart,
             Settings->NativeMCPInstructions,
             Settings->ListenHost,
-            Settings->bAllowNonLoopback))
+            Settings->bAllowNonLoopback,
+            /*bInAllowPortFallback=*/!bPortOverriddenByEnv))
     {
         FMcpReadinessState::Get().SetTransportReady(true);
         return;

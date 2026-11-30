@@ -1,5 +1,17 @@
 # Claude Code 配置
 
+## 推荐：多工程自动发现 Bridge（免改端口）
+
+Native MCP HTTP 端口冲突时会自动顺延（例如 `3000 -> 3001`），并将本机实例元数据写入用户级 `EngineWire/instances/instance-<PID>.json`（不含令牌）。推荐使用本仓库的 `scripts/enginewire-bridge.cjs`（Node 18+），一次接入即可自动发现并切换多个 UE 工程：
+
+```powershell
+claude mcp add unreal --scope user -- node "D:/tools/enginewire/scripts/enginewire-bridge.cjs"
+```
+
+单工程自动选中；多工程时可通过内置工具 `enginewire_list_instances` / `enginewire_select_instance` 列出候选并切换目标。
+
+## 直连固定端口 HTTP（旧方式）
+
 Claude Code（命令行与桌面版 Code 标签共用同一份配置）可直接连接 Native MCP，不需要上游 Node 代理。本仓库的 scripts/mcp-headers.cjs 通过 headersHelper 在每次连接时从工程读取令牌，配置里不保存令牌副本。需要 Node 18+。
 
 ## 前提
