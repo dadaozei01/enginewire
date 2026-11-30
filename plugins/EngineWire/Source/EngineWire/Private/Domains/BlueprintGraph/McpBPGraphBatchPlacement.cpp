@@ -528,12 +528,42 @@ void LayoutAutoPlacedNodes(UBlueprint* Blueprint, const FBatchState& State,
         return State.ExistingGuids.Contains(GuidStr) && IsExistingEntryAnchor(Node);
     };
 
-    // EW-007: snapshot comment box ownership per graph before seeding/expansion so batch rewiring
+    // EW-007: snapshot comment box ownership per touched graph before seeding/expansion so batch rewiring
     // never rips existing nodes out of untouched comment blocks or drags existing multi-entry merges.
+    // Only measure graphs actually touched by auto-placed nodes or link changes to avoid unnecessary
+    // work across unrelated graphs (such as AnimGraphs when only editing an EventGraph).
+    TSet<UEdGraph*> TouchedGraphs;
+    for (UEdGraphNode* Node : FreeNodes)
+    {
+        if (Node && Node->GetGraph())
+        {
+            TouchedGraphs.Add(Node->GetGraph());
+        }
+    }
+    for (const FBatchLinkChange& Change : State.LinkChanges)
+    {
+        if (UEdGraphNode* FromNode = FindBatchNode(Blueprint, Change.FromGuid))
+        {
+            if (FromNode->GetGraph())
+            {
+                TouchedGraphs.Add(FromNode->GetGraph());
+            }
+        }
+        if (UEdGraphNode* ToNode = FindBatchNode(Blueprint, Change.ToGuid))
+        {
+            if (ToNode->GetGraph())
+            {
+                TouchedGraphs.Add(ToNode->GetGraph());
+            }
+        }
+    }
+    if (TouchedGraphs.IsEmpty())
+    {
+        return;
+    }
+
     TMap<UEdGraph*, TArray<McpGraphLayoutDiag::FCommentGroup>> CommentsByGraph;
-    TArray<UEdGraph*> AllGraphsForComments;
-    Blueprint->GetAllGraphs(AllGraphsForComments);
-    for (UEdGraph* Graph : AllGraphsForComments)
+    for (UEdGraph* Graph : TouchedGraphs)
     {
         if (!Graph)
         {

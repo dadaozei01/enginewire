@@ -163,6 +163,14 @@ struct FMeasureContext
         if (!IsInGameThread() || !FSlateApplication::IsInitialized() || !SourceGraph) { return; }
         const UBlueprint* SourceBlueprint = FBlueprintEditorUtils::FindBlueprintForGraph(SourceGraph);
         if (!SourceBlueprint) { return; }
+        // Only plain UBlueprint K2 graphs are safe to clone into a transient UBlueprint for native
+        // Slate node preview. Blueprint subclasses (such as UAnimBlueprint, UWidgetBlueprint, or
+        // UControlRigBlueprint) route through subclass-specific node factories that CastChecked
+        // the owning Blueprint or require subclass-only state (e.g. TargetSkeleton); leave Preview
+        // empty so ShapeAndPins falls back cleanly to geometric estimation without crashing.
+        if (SourceBlueprint->GetClass() != UBlueprint::StaticClass()) { return; }
+        const UEdGraphSchema* Schema = SourceGraph->GetSchema();
+        if (!Schema || !Schema->IsA<UEdGraphSchema_K2>()) { return; }
         Preview.Reset(NewObject<UBlueprint>(GetTransientPackage()));
         Preview->ParentClass = SourceBlueprint->ParentClass;
         Preview->GeneratedClass = SourceBlueprint->GeneratedClass;
