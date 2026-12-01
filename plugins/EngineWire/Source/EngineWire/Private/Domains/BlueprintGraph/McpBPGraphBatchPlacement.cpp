@@ -749,6 +749,49 @@ void LayoutAutoPlacedNodes(UBlueprint* Blueprint, const FBatchState& State,
         FreeNodes.Append(ExpandedExec);
     }
 
+    // Release exec nodes that were completely orphaned (0 remaining exec links) by a replacement wire in this batch,
+    // so a stale un-deleted node cannot sit in the middle of the row and knock the newly inserted replacement down.
+    const auto HasAnyExecLink = [](const UEdGraphNode* Node) -> bool
+    {
+        if (!Node)
+        {
+            return false;
+        }
+        for (const UEdGraphPin* Pin : Node->Pins)
+        {
+            if (Pin && Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_Exec && Pin->LinkedTo.Num() > 0)
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+    for (const FBatchLinkChange& Change : State.LinkChanges)
+    {
+        if (!Change.bExec || Change.ReplacedGuids.Num() == 0)
+        {
+            continue;
+        }
+        UEdGraphNode* FromNode = FindBatchNode(Blueprint, Change.FromGuid);
+        UEdGraphNode_Comment* FromComment = OwnerCommentOf(FromNode);
+        for (const FString& OldGuid : Change.ReplacedGuids)
+        {
+            UEdGraphNode* OldNode = FindBatchNode(Blueprint, OldGuid);
+            if (!OldNode || !FromNode || OldNode->GetGraph() != FromNode->GetGraph() ||
+                IsFixedAnchor(OldNode) || FreeNodes.Contains(OldNode) || HasAnyExecLink(OldNode))
+            {
+                continue;
+            }
+            UEdGraphNode_Comment* OldComment = OwnerCommentOf(OldNode);
+            if (OldComment && OldComment != FromComment)
+            {
+                ++ProtectedCommentBoundaryCount;
+                continue;
+            }
+            FreeNodes.Add(OldNode);
+        }
+    }
+
     // Seed misplaced exclusive pure data producers directly wired into an existing fixed node.
     for (const FBatchLinkChange& Change : State.LinkChanges)
     {

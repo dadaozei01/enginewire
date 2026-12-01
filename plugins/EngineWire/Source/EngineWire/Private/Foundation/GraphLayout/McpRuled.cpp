@@ -423,6 +423,8 @@ private:
     TMap<int32, FBox2D> RegionBox;
     TArray<FBox2D> ObstacleAt;
     TArray<FStart> Queue;
+    TArray<FStart> DeferredMerges;
+    TSet<int32> DeferredMergeNodes;
     // Free nodes placed so far.
     TSet<int32> Settled;
     // A new event's region while its rows are laid out among themselves; then it moves as one clear of the others.
@@ -1323,6 +1325,146 @@ private:
         return true;
     }
 
+    bool IsExecReachable(int32 FromNode, int32 TargetNode) const
+    {
+        if (FromNode == TargetNode)
+        {
+            return true;
+        }
+        TSet<int32> Visited;
+        TArray<int32> Open = {FromNode};
+        Visited.Add(FromNode);
+        while (Open.Num() > 0)
+        {
+            const int32 Cur = Open.Pop(EAllowShrinking::No);
+            for (const int32 Link : Out[Cur])
+            {
+                const FLink& Each = P.Links[Link];
+                if (!Each.bExec || !IsExecShape(P.Shapes[Each.To]))
+                {
+                    continue;
+                }
+                if (Each.To == TargetNode)
+                {
+                    return true;
+                }
+                if (!Visited.Contains(Each.To))
+                {
+                    Visited.Add(Each.To);
+                    Open.Add(Each.To);
+                }
+            }
+        }
+        return false;
+    }
+
+    bool IsReachableFromDoneExecWithout(int32 Node, int32 SkipNode) const
+    {
+        TSet<int32> Visited;
+        TArray<int32> Open = {Node};
+        Visited.Add(Node);
+        Visited.Add(SkipNode);
+        while (Open.Num() > 0)
+        {
+            const int32 Cur = Open.Pop(EAllowShrinking::No);
+            for (const int32 Link : In[Cur])
+            {
+                const FLink& Each = P.Links[Link];
+                if (!Each.bExec || !IsExecShape(P.Shapes[Each.From]) || Visited.Contains(Each.From))
+                {
+                    continue;
+                }
+                if (Done[Each.From])
+                {
+                    return true;
+                }
+                Visited.Add(Each.From);
+                Open.Add(Each.From);
+            }
+        }
+        return false;
+    }
+
+    bool HasUnplacedAcyclicExecPredecessor(int32 TargetNode) const
+    {
+        if (!IsFree(TargetNode) || Done[TargetNode] || P.Shapes[TargetNode].ExecOut.Num() == 0)
+        {
+            return false;
+        }
+        int32 ExecInCount = 0;
+        for (const int32 Link : In[TargetNode])
+        {
+            if (P.Links[Link].bExec)
+            {
+                ++ExecInCount;
+            }
+        }
+        if (ExecInCount < 2)
+        {
+            return false;
+        }
+        for (const int32 Link : In[TargetNode])
+        {
+            const FLink& Each = P.Links[Link];
+            if (!Each.bExec || Done[Each.From] || !IsFree(Each.From) || Region[Each.From] != Region[TargetNode])
+            {
+                continue;
+            }
+            if (!IsExecReachable(TargetNode, Each.From) && IsReachableFromDoneExecWithout(Each.From, TargetNode))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void FlushDeferredMerges()
+    {
+        for (int32 Index = DeferredMerges.Num() - 1; Index >= 0; --Index)
+        {
+            if (Done[DeferredMerges[Index].Node])
+            {
+                DeferredMergeNodes.Remove(DeferredMerges[Index].Node);
+                DeferredMerges.RemoveAt(Index);
+            }
+        }
+        if (DeferredMerges.Num() == 0)
+        {
+            return;
+        }
+        // Release any deferred merge whose reachable acyclic sibling branches are all placed.
+        for (int32 Index = 0; Index < DeferredMerges.Num();)
+        {
+            const FStart& Entry = DeferredMerges[Index];
+            const bool bRegionMatches = Floating == INDEX_NONE || Region[Entry.Node] == Floating;
+            if (bRegionMatches && !HasUnplacedAcyclicExecPredecessor(Entry.Node))
+            {
+                Queue.Insert(Entry, 0);
+                DeferredMergeNodes.Remove(Entry.Node);
+                DeferredMerges.RemoveAt(Index);
+            }
+            else
+            {
+                ++Index;
+            }
+        }
+        // Never leave a deferred merge stranded when the current floating region or whole queue runs dry.
+        const bool bFloatingDrained = Floating != INDEX_NONE && (Queue.Num() == 0 || Region[Queue[0].Node] != Floating);
+        if (Queue.Num() == 0 || bFloatingDrained)
+        {
+            for (int32 Index = 0; Index < DeferredMerges.Num(); ++Index)
+            {
+                if (Floating == INDEX_NONE || Region[DeferredMerges[Index].Node] == Floating)
+                {
+                    Queue.Insert(DeferredMerges[Index], 0);
+                    DeferredMergeNodes.Remove(DeferredMerges[Index].Node);
+                    DeferredMerges.RemoveAt(Index);
+                    break;
+                }
+            }
+        }
+    }
+
     void Drain()
     {
         while (Queue.Num() > 0)
@@ -1339,9 +1481,11 @@ private:
                 }
                 PlaceRow(Start);
             }
+            FlushDeferredMerges();
             if (Floating != INDEX_NONE && (Queue.Num() == 0 || Region[Queue[0].Node] != Floating))
             {
                 SettleFloating();
+                FlushDeferredMerges();
             }
         }
     }
@@ -1513,6 +1657,26 @@ private:
                     }
                     continue;
                 }
+                // Defer acyclic diamond merges (e.g. CastA --Success--> DoOnce, CastA --Failed--> CastB --Success--> DoOnce)
+                // until sibling branches are placed, so the merge node sits right of all predecessors without a backward loop.
+                if (DeferredMergeNodes.Contains(Each.To))
+                {
+                    if (Next == INDEX_NONE)
+                    {
+                        bPrimaryExecTaken = true;
+                    }
+                    continue;
+                }
+                if (HasUnplacedAcyclicExecPredecessor(Each.To))
+                {
+                    DeferredMerges.Add(FStart{Each.To, Link, false, false});
+                    DeferredMergeNodes.Add(Each.To);
+                    if (Next == INDEX_NONE)
+                    {
+                        bPrimaryExecTaken = true;
+                    }
+                    continue;
+                }
                 if (Next == INDEX_NONE && !bPrimaryExecTaken)
                 {
                     Next = Each.To;
@@ -1630,6 +1794,27 @@ private:
             const float Line = Pos[From.From].Y + (Source.ExecOut.IsValidIndex(From.FromPin) ? Source.ExecOut[From.FromPin] : ExecLine(Source));
             const float* Left = Start.bBreak ? RowLeftOfBreak.Find(Start.Link) : nullptr;
             Want = Left ? FVector2D(*Left, Line) : FVector2D(Pos[From.From].X + Source.Width + K.ExecGap, Line);
+            // If an earlier exec output of From.From is a deferred merge (not yet placed on the primary line),
+            // drop this secondary branch below From.From so the primary exec wire has a clear horizontal corridor.
+            if (Start.bSide && !Start.bBreak)
+            {
+                bool bHasEarlierDeferredMerge = false;
+                for (const int32 OutLink : Out[From.From])
+                {
+                    const FLink& Sibling = P.Links[OutLink];
+                    if (Sibling.bExec && Sibling.FromPin < From.FromPin && DeferredMergeNodes.Contains(Sibling.To))
+                    {
+                        bHasEarlierDeferredMerge = true;
+                        break;
+                    }
+                }
+                if (bHasEarlierDeferredMerge)
+                {
+                    const FBox2D PartBounds = Bounds(P, Part);
+                    const double LocalTop = PartBounds.bIsValid ? PartBounds.Min.Y : -static_cast<double>(ExecLine(P.Shapes[Start.Node]));
+                    Want.Y = FMath::Max(Want.Y, Pos[From.From].Y + Source.Height + K.RowGap - LocalTop);
+                }
+            }
         }
         // A source in a fixed node or an earlier branch is not in this row's local Part. Constrain
         // against its world position too. An explicit row break is allowed to wrap back to the left.
@@ -1650,26 +1835,42 @@ private:
                     }
                 }
             }
-            // A row continuing directly from a fixed upstream node must keep its left-side pure data inputs
-            // horizontally clear of that upstream node whenever they overlap vertically (matching intra-row Local
-            // clearance), and keep pure data branches from overhanging behind a fixed entry/event's left edge.
+            // A row continuing directly from a fixed/placed upstream node (including a deferred diamond merge)
+            // must sit to the right of all already-placed in-region exec predecessors so every merging branch
+            // flows forward, keep its left-side pure data inputs horizontally clear of those predecessors
+            // whenever they overlap vertically, and keep pure data branches from overhanging behind a fixed entry/event's left edge.
             if (Start.Link != INDEX_NONE && !Start.bSide)
             {
                 const int32 UpstreamNode = P.Links[Start.Link].From;
-                const FBox2D UpstreamBox = BoxAt(UpstreamNode, Pos[UpstreamNode]);
-                const float ClearY = FMath::Max(K.NodePad, K.InputGap) + 1.0f;
-                for (int32 PartIndex = 0; PartIndex < Part.Nodes.Num(); ++PartIndex)
+                TArray<int32> ExecPreds;
+                ExecPreds.Add(UpstreamNode);
+                for (const int32 PredLink : In[Start.Node])
                 {
-                    const int32 PartNode = Part.Nodes[PartIndex];
-                    if (IsExecShape(P.Shapes[PartNode]))
+                    const FLink& PredWire = P.Links[PredLink];
+                    if (PredWire.bExec && IsPlaced(PredWire.From) && !Part.Nodes.Contains(PredWire.From) &&
+                        Region[PredWire.From] == Region[Start.Node])
                     {
-                        continue;
+                        ExecPreds.AddUnique(PredWire.From);
+                        Want.X = FMath::Max(Want.X, Pos[PredWire.From].X + Width(PredWire.From) + K.ExecGap);
                     }
-                    const double DataMinY = Want.Y + Part.At[PartIndex].Y;
-                    const double DataMaxY = DataMinY + P.Shapes[PartNode].Height;
-                    if (DataMinY < UpstreamBox.Max.Y + ClearY && UpstreamBox.Min.Y < DataMaxY + ClearY)
+                }
+                const float ClearY = FMath::Max(K.NodePad, K.InputGap) + 1.0f;
+                for (const int32 PredNode : ExecPreds)
+                {
+                    const FBox2D UpstreamBox = BoxAt(PredNode, Pos[PredNode]);
+                    for (int32 PartIndex = 0; PartIndex < Part.Nodes.Num(); ++PartIndex)
                     {
-                        Want.X = FMath::Max(Want.X, static_cast<float>(UpstreamBox.Max.X + K.DataGap - Part.At[PartIndex].X));
+                        const int32 PartNode = Part.Nodes[PartIndex];
+                        if (IsExecShape(P.Shapes[PartNode]))
+                        {
+                            continue;
+                        }
+                        const double DataMinY = Want.Y + Part.At[PartIndex].Y;
+                        const double DataMaxY = DataMinY + P.Shapes[PartNode].Height;
+                        if (DataMinY < UpstreamBox.Max.Y + ClearY && UpstreamBox.Min.Y < DataMaxY + ClearY)
+                        {
+                            Want.X = FMath::Max(Want.X, static_cast<float>(UpstreamBox.Max.X + K.DataGap - Part.At[PartIndex].X));
+                        }
                     }
                 }
                 if (P.Shapes[UpstreamNode].ExecIn < 0.0f)

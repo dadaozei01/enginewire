@@ -667,6 +667,45 @@ bool FMcpRuledTest::RunTest(const FString& Parameters)
         TestTrue(TEXT("downstream fixed B shifted right clear of inserted node"),
             Out.Pos[1].X >= Out.Pos[3].X + ShapeSet.Width + Params.ExecGap - 1.0);
     }
+    // Cast-chain fallback diamond merge (Event -> CastA(Success -> DoOnce, Failed -> CastB(Success -> DoOnce)) -> Spawn):
+    // DoOnce must be deferred until CastB is placed, sitting right of BOTH CastA and CastB on CastA's horizontal line
+    // with zero backward_exec reroute loops.
+    {
+        FProblem CastDiamond;
+        // 0: Event
+        // 1: CastA (2 exec outs: 0=Success -> DoOnce, 1=CastFailed -> CastB)
+        // 2: CastB (2 exec outs: 0=Success -> DoOnce, 1=CastFailed)
+        // 3: DoOnce (merge target, 1 exec out -> Spawn)
+        // 4: Spawn
+        CastDiamond.Shapes = {
+            Event(160.0f),
+            Exec(240.0f, 44.0f, 1, 2),
+            Exec(240.0f, 44.0f, 1, 2),
+            Exec(180.0f, 44.0f, 0, 1),
+            Exec(240.0f, 44.0f, 0, 1)
+        };
+        CastDiamond.Links = {
+            {0, 0, 1, 0, true},
+            {1, 0, 3, 0, true},
+            {1, 1, 2, 0, true},
+            {2, 0, 3, 0, true},
+            {3, 0, 4, 0, true}
+        };
+        CastDiamond.Free.Init(true, 5);
+        CastDiamond.Pos.Init(FVector2D::ZeroVector, 5);
+        const FSolution Out = McpRuled::Solve(CastDiamond, Params);
+        TestTrue(TEXT("CastB drops below CastA"),
+            Out.Pos[2].Y >= Out.Pos[1].Y + CastDiamond.Shapes[1].Height + Params.RowGap - 1.0);
+        TestTrue(TEXT("diamond merge DoOnce sits right of CastB (no backward exec wire)"),
+            Out.Pos[3].X >= Out.Pos[2].X + CastDiamond.Shapes[2].Width + Params.ExecGap - 1.0);
+        TestEqual(TEXT("diamond merge DoOnce stays level with primary CastA line"),
+            Out.Pos[3].Y, Out.Pos[1].Y, 1e-3);
+        TestEqual(TEXT("diamond merge produces zero backward_exec reroute loops"),
+            Out.Breaks.Num(), 0);
+        TestTrue(TEXT("Spawn follows DoOnce horizontally"),
+            Out.Pos[4].X >= Out.Pos[3].X + CastDiamond.Shapes[3].Width + Params.ExecGap - 1.0 &&
+            FMath::IsNearlyEqual(Out.Pos[4].Y, Out.Pos[3].Y, 1e-3));
+    }
     return true;
 }
 #endif
