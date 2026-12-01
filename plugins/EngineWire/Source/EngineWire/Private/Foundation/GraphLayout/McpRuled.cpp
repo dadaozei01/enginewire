@@ -1204,51 +1204,70 @@ private:
             return false;
         }
         const float Threshold = Pos[From].X + Width(From);
-        const float Need = Want.X + Bounds(P, Part).Max.X + K.ExecGap - Pos[Next].X;
-        if (Need > 0.0f)
+        // B and what runs after it (every exec path on from B, right of A): a row of another exec output of an
+        // earlier node is no part of the insert and stays where it is.
+        TSet<int32> Shift;
+        TArray<int32> Open = {Next};
+        while (Open.Num() > 0)
         {
-            // B and what runs after it (every exec path on from B, right of A): a row of another exec output of an
-            // earlier node is no part of the insert and stays where it is.
-            TSet<int32> Shift;
-            TArray<int32> Open = {Next};
-            while (Open.Num() > 0)
+            const int32 Node = Open.Pop(EAllowShrinking::No);
+            if (Shift.Contains(Node) || !IsPlaced(Node) || Region[Node] != Region[From] || Pos[Node].X < Threshold)
             {
-                const int32 Node = Open.Pop(EAllowShrinking::No);
-                if (Shift.Contains(Node) || !IsPlaced(Node) || Region[Node] != Region[From] || Pos[Node].X < Threshold)
+                continue;
+            }
+            Shift.Add(Node);
+            for (const int32 Link : Out[Node])
+            {
+                if (P.Links[Link].bExec)
                 {
-                    continue;
+                    Open.Add(P.Links[Link].To);
                 }
-                Shift.Add(Node);
-                for (const int32 Link : Out[Node])
+            }
+        }
+        // A value right of A that only nodes moving read moves with them, so its wires do not stretch.
+        const auto AddValues = [this, &Shift, From]()
+        {
+            for (bool bGrew = true; bGrew;)
+            {
+                bGrew = false;
+                for (int32 Node = 0; Node < Count; ++Node)
                 {
-                    if (P.Links[Link].bExec)
+                    if (Shift.Contains(Node) || !Done[Node] || IsExecShape(P.Shapes[Node]) || Region[Node] != Region[From] ||
+                        Pos[Node].X <= Pos[From].X || Out[Node].Num() == 0)
                     {
-                        Open.Add(P.Links[Link].To);
+                        continue;
+                    }
+                    if (!Out[Node].ContainsByPredicate([this, &Shift](int32 Link) { return !Shift.Contains(P.Links[Link].To); }))
+                    {
+                        Shift.Add(Node);
+                        bGrew = true;
                     }
                 }
             }
-            // A value right of A that only nodes moving read moves with them, so its wires do not stretch.
-            const auto AddValues = [this, &Shift, From]()
+        };
+        AddValues();
+        const float ClearY = FMath::Max(K.NodePad, K.InputGap) + 1.0f;
+        const auto ComputeNeed = [&](const TSet<int32>& ShiftSet) -> float
+        {
+            float Required = Want.X + Bounds(P, Part).Max.X + K.ExecGap - Pos[Next].X;
+            for (const int32 ShiftNode : ShiftSet)
             {
-                for (bool bGrew = true; bGrew;)
+                const FBox2D ShiftBox = BoxAt(ShiftNode, Pos[ShiftNode]);
+                const float ClearX = IsExecShape(P.Shapes[ShiftNode]) ? K.ExecGap : K.DataGap;
+                for (int32 PartIndex = 0; PartIndex < Part.Nodes.Num(); ++PartIndex)
                 {
-                    bGrew = false;
-                    for (int32 Node = 0; Node < Count; ++Node)
+                    const FBox2D PartBox = BoxAt(Part.Nodes[PartIndex], Want + Part.At[PartIndex]);
+                    if (PartBox.Min.Y < ShiftBox.Max.Y + ClearY && ShiftBox.Min.Y < PartBox.Max.Y + ClearY)
                     {
-                        if (Shift.Contains(Node) || !Done[Node] || IsExecShape(P.Shapes[Node]) || Region[Node] != Region[From] ||
-                            Pos[Node].X <= Pos[From].X || Out[Node].Num() == 0)
-                        {
-                            continue;
-                        }
-                        if (!Out[Node].ContainsByPredicate([this, &Shift](int32 Link) { return !Shift.Contains(P.Links[Link].To); }))
-                        {
-                            Shift.Add(Node);
-                            bGrew = true;
-                        }
+                        Required = FMath::Max(Required, static_cast<float>(PartBox.Max.X + ClearX - ShiftBox.Min.X));
                     }
                 }
-            };
-            AddValues();
+            }
+            return Required;
+        };
+        float Need = ComputeNeed(Shift);
+        if (Need > 0.0f)
+        {
             // A node that stays and that the moved ones would now run into: fall back to moving all of A's region right
             // of A, as before, so nothing ends up on top of anything.
             bool bClash = false;
@@ -1278,6 +1297,7 @@ private:
                     }
                 }
                 AddValues();
+                Need = FMath::Max(Need, ComputeNeed(Shift));
             }
             for (const int32 Node : Shift)
             {
@@ -1630,17 +1650,34 @@ private:
                     }
                 }
             }
-            // A row continuing directly from a fixed entry/event keeps its pure data branches from overhanging
-            // to the left of the entry's left edge.
+            // A row continuing directly from a fixed upstream node must keep its left-side pure data inputs
+            // horizontally clear of that upstream node whenever they overlap vertically (matching intra-row Local
+            // clearance), and keep pure data branches from overhanging behind a fixed entry/event's left edge.
             if (Start.Link != INDEX_NONE && !Start.bSide)
             {
-                const int32 EntryNode = P.Links[Start.Link].From;
-                if (P.Shapes[EntryNode].ExecIn < 0.0f)
+                const int32 UpstreamNode = P.Links[Start.Link].From;
+                const FBox2D UpstreamBox = BoxAt(UpstreamNode, Pos[UpstreamNode]);
+                const float ClearY = FMath::Max(K.NodePad, K.InputGap) + 1.0f;
+                for (int32 PartIndex = 0; PartIndex < Part.Nodes.Num(); ++PartIndex)
+                {
+                    const int32 PartNode = Part.Nodes[PartIndex];
+                    if (IsExecShape(P.Shapes[PartNode]))
+                    {
+                        continue;
+                    }
+                    const double DataMinY = Want.Y + Part.At[PartIndex].Y;
+                    const double DataMaxY = DataMinY + P.Shapes[PartNode].Height;
+                    if (DataMinY < UpstreamBox.Max.Y + ClearY && UpstreamBox.Min.Y < DataMaxY + ClearY)
+                    {
+                        Want.X = FMath::Max(Want.X, static_cast<float>(UpstreamBox.Max.X + K.DataGap - Part.At[PartIndex].X));
+                    }
+                }
+                if (P.Shapes[UpstreamNode].ExecIn < 0.0f)
                 {
                     const FBox2D PartBounds = Bounds(P, Part);
                     if (PartBounds.bIsValid)
                     {
-                        Want.X = FMath::Max(Want.X, static_cast<float>(Pos[EntryNode].X) - static_cast<float>(PartBounds.Min.X));
+                        Want.X = FMath::Max(Want.X, static_cast<float>(Pos[UpstreamNode].X) - static_cast<float>(PartBounds.Min.X));
                     }
                 }
             }

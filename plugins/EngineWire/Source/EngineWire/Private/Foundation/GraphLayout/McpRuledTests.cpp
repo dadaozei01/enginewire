@@ -597,6 +597,76 @@ bool FMcpRuledTest::RunTest(const FString& Parameters)
         TestTrue(TEXT("opt-in long fanout data wire gets tidy reroute breaks"),
             RoutedOut.Breaks.Num() >= 1);
     }
+    // Inline insert with left-side pure data inputs between two fixed nodes (FixedEvent -> NewCall(with 2 pure inputs) -> FixedAfter):
+    // NewCall must stay level on the exec line (pushing Want.X right so its pure inputs clear FixedEvent) instead of dropping down.
+    {
+        FProblem InsertWithData;
+        // 0: Fixed Event at (0, 0)
+        // 1: Fixed After at (296, 0)
+        // 2: Free Call with 2 data inputs
+        // 3: Free Pure getter 1 feeding Call pin 0
+        // 4: Free Pure getter 2 feeding Call pin 1
+        FShape EventShape = Event(120.0f);
+        FShape CallShape = Exec(220.0f, 44.0f, 2, 1);
+        FShape AfterShape = Exec(200.0f, 44.0f, 0, 1);
+        InsertWithData.Shapes = {EventShape, AfterShape, CallShape, Pure(0), Pure(0)};
+        InsertWithData.Links = {
+            {0, 0, 2, 0, true},
+            {2, 0, 1, 0, true},
+            {3, 0, 2, 0, false},
+            {4, 0, 2, 1, false}
+        };
+        InsertWithData.Free = {false, false, true, true, true};
+        InsertWithData.Pos = {
+            FVector2D(0.0, 0.0),
+            FVector2D(296.0, 0.0),
+            FVector2D::ZeroVector,
+            FVector2D::ZeroVector,
+            FVector2D::ZeroVector
+        };
+        const FSolution Out = McpRuled::Solve(InsertWithData, Params);
+        const double EventLine = Out.Pos[0].Y + EventShape.ExecOut[0];
+        const double CallLine = Out.Pos[2].Y + CallShape.ExecIn;
+        const double AfterLine = Out.Pos[1].Y + AfterShape.ExecIn;
+        TestEqual(TEXT("inserted node with pure inputs stays level with fixed upstream event"), CallLine, EventLine, 1e-3);
+        TestEqual(TEXT("fixed downstream node stays level with upstream event"), AfterLine, EventLine, 1e-3);
+        TestTrue(TEXT("inserted pure input 1 clears fixed upstream event horizontally"),
+            Out.Pos[3].X >= Out.Pos[0].X + EventShape.Width + Params.DataGap - 1.0);
+        TestTrue(TEXT("fixed downstream node shifted right clear of inserted call"),
+            Out.Pos[1].X >= Out.Pos[2].X + CallShape.Width + Params.ExecGap - 1.0);
+    }
+    // Inline insert before a fixed downstream node that owns a fixed left-side pure getter (FixedA -> NewSet -> FixedB(with FixedGetter)):
+    // MakeRoom must shift both FixedB and FixedGetter far enough right that FixedGetter clears NewSet, keeping NewSet level on the exec line.
+    {
+        FProblem InsertBeforeGetter;
+        // 0: Fixed A at (0, 0)
+        // 1: Fixed B at (420, 0) with 1 data input
+        // 2: Fixed Getter at (220, 44) feeding B's data input 0 (sits right of A, left of B)
+        // 3: Free Set inserted between A and B
+        FShape ShapeA = Exec(160.0f, 44.0f, 0, 1);
+        FShape ShapeB = Exec(200.0f, 44.0f, 1, 1);
+        FShape ShapeGetter = Pure(0);
+        FShape ShapeSet = Exec(120.0f, 44.0f, 0, 1);
+        InsertBeforeGetter.Shapes = {ShapeA, ShapeB, ShapeGetter, ShapeSet};
+        InsertBeforeGetter.Links = {
+            {0, 0, 3, 0, true},
+            {3, 0, 1, 0, true},
+            {2, 0, 1, 0, false}
+        };
+        InsertBeforeGetter.Free = {false, false, false, true};
+        InsertBeforeGetter.Pos = {
+            FVector2D(0.0, 0.0),
+            FVector2D(420.0, 0.0),
+            FVector2D(220.0, 44.0),
+            FVector2D::ZeroVector
+        };
+        const FSolution Out = McpRuled::Solve(InsertBeforeGetter, Params);
+        TestEqual(TEXT("inserted node before downstream getter stays level with A"), Out.Pos[3].Y, Out.Pos[0].Y, 1e-3);
+        TestTrue(TEXT("downstream fixed getter shifted right clear of inserted node"),
+            Out.Pos[2].X >= Out.Pos[3].X + ShapeSet.Width + Params.DataGap - 1.0);
+        TestTrue(TEXT("downstream fixed B shifted right clear of inserted node"),
+            Out.Pos[1].X >= Out.Pos[3].X + ShapeSet.Width + Params.ExecGap - 1.0);
+    }
     return true;
 }
 #endif
