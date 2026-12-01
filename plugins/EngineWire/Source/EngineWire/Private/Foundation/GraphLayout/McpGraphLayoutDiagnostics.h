@@ -38,6 +38,23 @@ struct FEdgeIssue
     int32 CrossedNodeCount = 0;
 };
 
+/** End-to-end logical wire metric computed by folding intermediate reroute knots into one polyline. */
+struct FLogicalEdgeMetric
+{
+    FString EdgeType;
+    FString FromGuid;
+    FString FromTitle;
+    FString FromPin;
+    FString ToGuid;
+    FString ToTitle;
+    FString ToPin;
+    double DirectLength = 0.0;
+    double TotalPathLength = 0.0;
+    double DetourLength = 0.0;
+    int32 KnotCount = 0;
+    int32 ReversalCount = 0;
+};
+
 struct FLayoutQualityReport
 {
     int32 NodeOverlapCount = 0;
@@ -48,12 +65,16 @@ struct FLayoutQualityReport
     int32 LongCrossRegionExecCount = 0;
     int32 LongDelegateEdgeCount = 0;
     int32 LongDataEdgeCount = 0;
+    int32 LogicalLongDataEdgeCount = 0;
+    int32 TotalDataReversalCount = 0;
     int32 DanglingAutoKnotCount = 0;
     int32 BoundaryEdgeCount = 0;
     double MaxDataEdgeLength = 0.0;
+    double MaxLogicalDataPathLength = 0.0;
     double MaxDisplacement = 0.0;
     TArray<FEdgeIssue> Issues;
     TArray<FEdgeIssue> BoundaryEdges;
+    TArray<FLogicalEdgeMetric> WorstLogicalEdges;
     TArray<TArray<FString>> UnusedPureGroups;
 
     TSharedRef<FJsonObject> ToJson() const;

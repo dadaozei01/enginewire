@@ -784,6 +784,100 @@ bool FMcpRuledLocalizationTest::RunTest(const FString& Parameters)
         TestTrue(TEXT("snapshot restored KnotB->Dst link"), KnotB->GetOutputPin()->LinkedTo.Contains(DstIn));
         TestEqual(TEXT("snapshot restored Src X"), Src->NodePosX, 0);
         TestEqual(TEXT("snapshot restored Dst Y"), Dst->NodePosY, 0);
+
+        // P2-A: Dual-metric logical edge diagnostics must detect U-turn reversals and detour length across 2 knots.
+        Src->NodePosX = 0;
+        Src->NodePosY = 0;
+        KnotA->NodePosX = 400;
+        KnotA->NodePosY = 260;
+        KnotB->NodePosX = 400;
+        KnotB->NodePosY = 20;
+        Dst->NodePosX = 760;
+        Dst->NodePosY = 0;
+        const McpGraphLayoutDiag::FLayoutQualityReport LogicalReport =
+            McpGraphLayoutDiag::AnalyzeGraphQuality(KnotGraph);
+        TestTrue(TEXT("logical diagnostics detect U-turn data reversal"), LogicalReport.TotalDataReversalCount >= 1);
+        TestTrue(TEXT("logical diagnostics flag logical long/detoured data edge"), LogicalReport.LogicalLongDataEdgeCount >= 1);
+        TestTrue(TEXT("worstLogicalEdges reports 2 knots and >100px detour"),
+            LogicalReport.WorstLogicalEdges.Num() >= 1 &&
+            LogicalReport.WorstLogicalEdges[0].KnotCount == 2 &&
+            LogicalReport.WorstLogicalEdges[0].ReversalCount >= 1 &&
+            LogicalReport.WorstLogicalEdges[0].DetourLength > 100.0);
+    }
+    // P2-B: Whitelisted deterministic pure-math node (e.g. Multiply_DoubleDouble(Getter, 0.5)) is localized
+    // for distant readers while keeping the semantic topology fingerprint invariant; Random* is never localized.
+    {
+        UBlueprint* MathBP = FKismetEditorUtilities::CreateBlueprint(AActor::StaticClass(), GetTransientPackage(),
+            MakeUniqueObjectName(GetTransientPackage(), UBlueprint::StaticClass(), TEXT("PureMathLocalizeTest")),
+            BPTYPE_Normal, UBlueprint::StaticClass(), UBlueprintGeneratedClass::StaticClass());
+        FEdGraphPinType DoublePinType;
+        DoublePinType.PinCategory = UEdGraphSchema_K2::PC_Real;
+        DoublePinType.PinSubCategory = UEdGraphSchema_K2::PC_Double;
+        FBlueprintEditorUtils::AddMemberVariable(MathBP, TEXT("GridWidth"), DoublePinType);
+        FBlueprintEditorUtils::AddMemberVariable(MathBP, TEXT("OutA"), DoublePinType);
+        FBlueprintEditorUtils::AddMemberVariable(MathBP, TEXT("OutB"), DoublePinType);
+        FKismetEditorUtilities::CompileBlueprint(MathBP);
+
+        UEdGraph* MathGraph = FBlueprintEditorUtils::CreateNewGraph(
+            MathBP, TEXT("TestPureMathLocalize"), UEdGraph::StaticClass(), UEdGraphSchema_K2::StaticClass());
+        FBlueprintEditorUtils::AddFunctionGraph<UFunction>(MathBP, MathGraph, true, static_cast<UFunction*>(nullptr));
+        UK2Node_FunctionEntry* Entry = nullptr;
+        for (UEdGraphNode* Node : MathGraph->Nodes)
+        {
+            if (UK2Node_FunctionEntry* Found = Cast<UK2Node_FunctionEntry>(Node)) { Entry = Found; break; }
+        }
+        if (!Entry) { return false; }
+
+        UK2Node_VariableGet* WidthGet = NewObject<UK2Node_VariableGet>(MathGraph);
+        WidthGet->CreateNewGuid();
+        WidthGet->VariableReference.SetSelfMember(TEXT("GridWidth"));
+        MathGraph->AddNode(WidthGet, false, false);
+        WidthGet->AllocateDefaultPins();
+
+        UK2Node_CallFunction* HalfWidth = NewObject<UK2Node_CallFunction>(MathGraph);
+        HalfWidth->SetFromFunction(UKismetMathLibrary::StaticClass()->FindFunctionByName(TEXT("Multiply_DoubleDouble")));
+        HalfWidth->CreateNewGuid();
+        HalfWidth->AllocateDefaultPins();
+        MathGraph->AddNode(HalfWidth, false, false);
+        if (UEdGraphPin* PinB = HalfWidth->FindPin(TEXT("B"), EGPD_Input))
+        {
+            PinB->DefaultValue = TEXT("0.5");
+        }
+
+        UK2Node_VariableSet* SetNear = NewObject<UK2Node_VariableSet>(MathGraph);
+        SetNear->CreateNewGuid();
+        SetNear->VariableReference.SetSelfMember(TEXT("OutA"));
+        MathGraph->AddNode(SetNear, false, false);
+        SetNear->AllocateDefaultPins();
+        SetNear->NodePosX = 280;
+        SetNear->NodePosY = 0;
+
+        UK2Node_VariableSet* SetFar = NewObject<UK2Node_VariableSet>(MathGraph);
+        SetFar->CreateNewGuid();
+        SetFar->VariableReference.SetSelfMember(TEXT("OutB"));
+        MathGraph->AddNode(SetFar, false, false);
+        SetFar->AllocateDefaultPins();
+        SetFar->NodePosX = 1600;
+        SetFar->NodePosY = 0;
+
+        Entry->FindPin(UEdGraphSchema_K2::PN_Then)->MakeLinkTo(SetNear->FindPin(UEdGraphSchema_K2::PN_Execute));
+        SetNear->FindPin(UEdGraphSchema_K2::PN_Then)->MakeLinkTo(SetFar->FindPin(UEdGraphSchema_K2::PN_Execute));
+        WidthGet->FindPin(TEXT("GridWidth"), EGPD_Output)->MakeLinkTo(HalfWidth->FindPin(TEXT("A"), EGPD_Input));
+        HalfWidth->GetReturnValuePin()->MakeLinkTo(SetNear->FindPin(TEXT("OutA"), EGPD_Input));
+        HalfWidth->GetReturnValuePin()->MakeLinkTo(SetFar->FindPin(TEXT("OutB"), EGPD_Input));
+
+        const TArray<FString> BeforeFp = McpGraphLayoutDiag::BuildSemanticTopologyFingerprint(MathGraph);
+        McpRuled::FParams Params;
+        Params.bLocalizeSharedGetters = true;
+        Params.bAllowMovingExisting = false;
+        FString Failure;
+        TArray<UEdGraphNode*> Added;
+        McpRuled::LayoutNodes(MathGraph, {WidthGet, HalfWidth, SetFar}, nullptr, &Added, nullptr, Params, &Failure);
+        TestTrue(*FString::Printf(TEXT("pure-math localization layout succeeds: %s"), *Failure), Failure.IsEmpty());
+        TestTrue(TEXT("pure-math helper and its getter were localized for distant SetFar"), Added.Num() >= 2);
+        const TArray<FString> AfterFp = McpGraphLayoutDiag::BuildSemanticTopologyFingerprint(MathGraph);
+        TestTrue(TEXT("semantic topology fingerprint stays invariant after pure-math localization"),
+            McpGraphLayoutDiag::DiffTopologyFingerprints(BeforeFp, AfterFp).IsMatched());
     }
 
     return true;

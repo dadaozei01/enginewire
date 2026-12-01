@@ -1522,15 +1522,71 @@ float LayoutNodes(UEdGraph* Graph, const TArray<UEdGraphNode*>& Free, const FVec
                 {
                     continue;
                 }
-                const bool bIsKismetMathBreak =
+                const bool bIsKismetMathStaticPure =
                     Function->GetOuter() == UKismetMathLibrary::StaticClass() &&
                     Function->HasAllFunctionFlags(FUNC_Native | FUNC_Static | FUNC_BlueprintPure) &&
+                    !Function->GetName().Contains(TEXT("Random"), ESearchCase::IgnoreCase);
+                const bool bIsKismetMathBreak =
+                    bIsKismetMathStaticPure &&
                     Function->GetName().StartsWith(TEXT("Break")) &&
                     Pins[Source].DataIn.Num() == 1 && Pins[Source].DataOut.Num() >= 1;
                 if (bIsKismetMathBreak)
                 {
                     // Pure KismetMathLibrary Break* (e.g. BreakVector, BreakRotator, BreakTransform) fed by a copyable pure source.
                     if (!TryBuildCopyTargetPlan(Source, Pins[Source].DataIn[0], TargetPlan))
+                    {
+                        continue;
+                    }
+                }
+                else if (bIsKismetMathStaticPure &&
+                         Pins[Source].DataOut.Num() == 1 &&
+                         !Pins[Source].DataOut[0]->ParentPin &&
+                         Pins[Source].DataOut[0]->SubPins.Num() == 0)
+                {
+                    // Whitelisted deterministic pure math/conversion node with at most 1 linked input
+                    // (fed by a copyable pure getter/param) and literal defaults on all remaining inputs.
+                    // Never duplicates by-ref pins, RandomStream inputs, or multi-branch expression trees.
+                    UEdGraphPin* LinkedInput = nullptr;
+                    int32 LinkedCount = 0;
+                    bool bSafeMath = true;
+                    for (UEdGraphPin* Input : Call->Pins)
+                    {
+                        if (!Input || Input->Direction != EGPD_Input || Input->PinName == UEdGraphSchema_K2::PN_Self)
+                        {
+                            continue;
+                        }
+                        if (!IsShown(*Call, Input) && Input->LinkedTo.Num() == 0)
+                        {
+                            continue;
+                        }
+                        if (Input->PinType.bIsReference || Input->ParentPin || Input->SubPins.Num() > 0 ||
+                            (Input->PinType.PinSubCategoryObject.IsValid() &&
+                             Input->PinType.PinSubCategoryObject->GetName().Contains(TEXT("RandomStream"), ESearchCase::IgnoreCase)))
+                        {
+                            bSafeMath = false;
+                            break;
+                        }
+                        if (Input->LinkedTo.Num() > 1)
+                        {
+                            bSafeMath = false;
+                            break;
+                        }
+                        if (Input->LinkedTo.Num() == 1)
+                        {
+                            LinkedInput = Input;
+                            ++LinkedCount;
+                        }
+                        else if (Input->DefaultObject != nullptr)
+                        {
+                            bSafeMath = false;
+                            break;
+                        }
+                    }
+                    if (!bSafeMath || LinkedCount > 1)
+                    {
+                        continue;
+                    }
+                    if (LinkedCount == 1 && !TryBuildCopyTargetPlan(Source, LinkedInput, TargetPlan))
                     {
                         continue;
                     }

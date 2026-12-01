@@ -123,27 +123,94 @@ FString CanonicalSourceId(const UEdGraphNode* Node)
             Function->GetOuter() == UKismetMathLibrary::StaticClass() &&
             Function->HasAllFunctionFlags(FUNC_Native | FUNC_Static | FUNC_BlueprintPure) &&
             !Function->HasAnyFunctionFlags(FUNC_Event | FUNC_BlueprintEvent | FUNC_Net) &&
-            Function->GetName().StartsWith(TEXT("Break")))
+            !Function->GetName().Contains(TEXT("Random"), ESearchCase::IgnoreCase))
         {
-            const UEdGraphPin* SingleInput = nullptr;
-            int32 InputCount = 0;
-            for (const UEdGraphPin* Pin : Call->Pins)
+            if (Function->GetName().StartsWith(TEXT("Break")))
             {
-                if (!Pin || Pin->Direction != EGPD_Input || Pin->PinName == UEdGraphSchema_K2::PN_Self)
+                const UEdGraphPin* SingleInput = nullptr;
+                int32 InputCount = 0;
+                for (const UEdGraphPin* Pin : Call->Pins)
                 {
-                    continue;
+                    if (!Pin || Pin->Direction != EGPD_Input || Pin->PinName == UEdGraphSchema_K2::PN_Self)
+                    {
+                        continue;
+                    }
+                    if (IsShownPin(*Call, Pin) || Pin->LinkedTo.Num() > 0)
+                    {
+                        SingleInput = Pin;
+                        ++InputCount;
+                    }
                 }
-                if (IsShownPin(*Call, Pin) || Pin->LinkedTo.Num() > 0)
+                if (InputCount == 1 && SingleInput && SingleInput->LinkedTo.Num() == 1 && SingleInput->LinkedTo[0])
                 {
-                    SingleInput = Pin;
-                    ++InputCount;
+                    const FString InputId = CanonicalSourceId(SingleInput->LinkedTo[0]->GetOwningNode()) + TEXT(".") +
+                                            SingleInput->LinkedTo[0]->PinName.ToString();
+                    return TEXT("break-call:") + Function->GetPathName() + TEXT("(") + InputId + TEXT(")");
                 }
             }
-            if (InputCount == 1 && SingleInput && SingleInput->LinkedTo.Num() == 1 && SingleInput->LinkedTo[0])
+            else
             {
-                const FString InputId = CanonicalSourceId(SingleInput->LinkedTo[0]->GetOwningNode()) + TEXT(".") +
-                                        SingleInput->LinkedTo[0]->PinName.ToString();
-                return TEXT("break-call:") + Function->GetPathName() + TEXT("(") + InputId + TEXT(")");
+                // Whitelisted deterministic pure math/conversion node: 1 output, <=1 linked input (rest literals),
+                // no by-ref pins and no RandomStream inputs.
+                int32 OutCount = 0;
+                int32 LinkedInputs = 0;
+                bool bSafeMath = true;
+                TArray<FString> ArgTokens;
+                for (const UEdGraphPin* Pin : Call->Pins)
+                {
+                    if (!Pin || Pin->PinName == UEdGraphSchema_K2::PN_Self)
+                    {
+                        continue;
+                    }
+                    if (Pin->Direction == EGPD_Output)
+                    {
+                        if (IsShownPin(*Call, Pin))
+                        {
+                            ++OutCount;
+                            if (Pin->ParentPin || Pin->SubPins.Num() > 0)
+                            {
+                                bSafeMath = false;
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    if (Pin->Direction == EGPD_Input && (IsShownPin(*Call, Pin) || Pin->LinkedTo.Num() > 0))
+                    {
+                        if (Pin->PinType.bIsReference || Pin->ParentPin || Pin->SubPins.Num() > 0 ||
+                            (Pin->PinType.PinSubCategoryObject.IsValid() &&
+                             Pin->PinType.PinSubCategoryObject->GetName().Contains(TEXT("RandomStream"), ESearchCase::IgnoreCase)))
+                        {
+                            bSafeMath = false;
+                            break;
+                        }
+                        if (Pin->LinkedTo.Num() > 1)
+                        {
+                            bSafeMath = false;
+                            break;
+                        }
+                        if (Pin->LinkedTo.Num() == 1 && Pin->LinkedTo[0])
+                        {
+                            ++LinkedInputs;
+                            const FString InputId = CanonicalSourceId(Pin->LinkedTo[0]->GetOwningNode()) + TEXT(".") +
+                                                    Pin->LinkedTo[0]->PinName.ToString();
+                            ArgTokens.Add(Pin->PinName.ToString() + TEXT("=") + InputId);
+                        }
+                        else
+                        {
+                            if (Pin->DefaultObject != nullptr)
+                            {
+                                bSafeMath = false;
+                                break;
+                            }
+                            ArgTokens.Add(Pin->PinName.ToString() + TEXT("=") + Pin->DefaultValue);
+                        }
+                    }
+                }
+                if (bSafeMath && OutCount == 1 && LinkedInputs <= 1)
+                {
+                    return TEXT("pure-math:") + Function->GetPathName() + TEXT("(") + FString::Join(ArgTokens, TEXT(",")) + TEXT(")");
+                }
             }
         }
         if (Function && !Call->IsLatentFunction() &&
@@ -336,6 +403,24 @@ TSharedRef<FJsonObject> EdgeIssueToJson(const FEdgeIssue& Issue)
     }
     return Obj;
 }
+
+TSharedRef<FJsonObject> LogicalEdgeMetricToJson(const FLogicalEdgeMetric& Metric)
+{
+    TSharedRef<FJsonObject> Obj = MakeShared<FJsonObject>();
+    Obj->SetStringField(TEXT("edgeType"), Metric.EdgeType);
+    Obj->SetStringField(TEXT("fromNodeId"), Metric.FromGuid);
+    Obj->SetStringField(TEXT("fromTitle"), Metric.FromTitle);
+    Obj->SetStringField(TEXT("fromPin"), Metric.FromPin);
+    Obj->SetStringField(TEXT("toNodeId"), Metric.ToGuid);
+    Obj->SetStringField(TEXT("toTitle"), Metric.ToTitle);
+    Obj->SetStringField(TEXT("toPin"), Metric.ToPin);
+    Obj->SetNumberField(TEXT("directLength"), FMath::RoundToInt(Metric.DirectLength));
+    Obj->SetNumberField(TEXT("totalPathLength"), FMath::RoundToInt(Metric.TotalPathLength));
+    Obj->SetNumberField(TEXT("detourLength"), FMath::RoundToInt(Metric.DetourLength));
+    Obj->SetNumberField(TEXT("knotCount"), Metric.KnotCount);
+    Obj->SetNumberField(TEXT("reversalCount"), Metric.ReversalCount);
+    return Obj;
+}
 } // namespace
 
 TSharedRef<FJsonObject> FLayoutQualityReport::ToJson() const
@@ -349,9 +434,12 @@ TSharedRef<FJsonObject> FLayoutQualityReport::ToJson() const
     Obj->SetNumberField(TEXT("longCrossRegionExecCount"), LongCrossRegionExecCount);
     Obj->SetNumberField(TEXT("longDelegateEdgeCount"), LongDelegateEdgeCount);
     Obj->SetNumberField(TEXT("longDataEdgeCount"), LongDataEdgeCount);
+    Obj->SetNumberField(TEXT("logicalLongDataEdgeCount"), LogicalLongDataEdgeCount);
+    Obj->SetNumberField(TEXT("totalDataReversalCount"), TotalDataReversalCount);
     Obj->SetNumberField(TEXT("danglingAutoKnotCount"), DanglingAutoKnotCount);
     Obj->SetNumberField(TEXT("boundaryEdgeCount"), BoundaryEdgeCount);
     Obj->SetNumberField(TEXT("maxDataEdgeLength"), FMath::RoundToInt(MaxDataEdgeLength));
+    Obj->SetNumberField(TEXT("maxLogicalDataPathLength"), FMath::RoundToInt(MaxLogicalDataPathLength));
     Obj->SetNumberField(TEXT("maxDisplacement"), FMath::RoundToInt(MaxDisplacement));
 
     TArray<TSharedPtr<FJsonValue>> IssueArr;
@@ -361,6 +449,17 @@ TSharedRef<FJsonObject> FLayoutQualityReport::ToJson() const
         IssueArr.Add(MakeShared<FJsonValueObject>(EdgeIssueToJson(Issues[Index])));
     }
     Obj->SetArrayField(TEXT("issues"), IssueArr);
+
+    if (WorstLogicalEdges.Num() > 0)
+    {
+        TArray<TSharedPtr<FJsonValue>> LogicalArr;
+        const int32 MaxLogical = FMath::Min(WorstLogicalEdges.Num(), 15);
+        for (int32 Index = 0; Index < MaxLogical; ++Index)
+        {
+            LogicalArr.Add(MakeShared<FJsonValueObject>(LogicalEdgeMetricToJson(WorstLogicalEdges[Index])));
+        }
+        Obj->SetArrayField(TEXT("worstLogicalEdges"), LogicalArr);
+    }
 
     if (BoundaryEdges.Num() > 0)
     {
@@ -621,12 +720,13 @@ TArray<FString> BuildSemanticTopologyFingerprint(const UEdGraph* Graph)
         }
         const auto AddFingerprintRow = [&Rows](const FString& Row, const FString& Target)
         {
-            // Canonicalized pure helper nodes (const-get, break-struct, break-call) already encode their
+            // Canonicalized pure helper nodes (const-get, break-struct, break-call, pure-math) already encode their
             // exact input inside their canonical ID; deduplicating their incoming helper wires keeps the
             // fingerprint invariant when localized copies are materialized.
             const bool bCanonicalHelperTarget = Target.StartsWith(TEXT("const-get:")) ||
                                                 Target.StartsWith(TEXT("break-struct:")) ||
-                                                Target.StartsWith(TEXT("break-call:"));
+                                                Target.StartsWith(TEXT("break-call:")) ||
+                                                Target.StartsWith(TEXT("pure-math:"));
             if (bCanonicalHelperTarget)
             {
                 Rows.AddUnique(Row);
@@ -1464,6 +1564,139 @@ FLayoutQualityReport AnalyzeGraphQuality(const UEdGraph* Graph,
         }
         return A.Length > B.Length;
     });
+
+    // 3b. Logical end-to-end edge metrics (folding intermediate reroute knots into one polyline).
+    for (const UEdGraphNode* From : AllNodes)
+    {
+        if (!From || From->IsA<UK2Node_Knot>())
+        {
+            continue;
+        }
+        const McpRuled::FShape& FromShape = Shapes[From];
+        for (const UEdGraphPin* OutPin : From->Pins)
+        {
+            if (!IsShownPin(*From, OutPin) || OutPin->Direction != EGPD_Output)
+            {
+                continue;
+            }
+            const bool bExec = OutPin->PinType.PinCategory == UEdGraphSchema_K2::PC_Exec;
+            const bool bDelegate = IsDelegatePin(OutPin);
+            const FString EdgeType = bExec ? TEXT("exec") : (bDelegate ? TEXT("delegate") : TEXT("data"));
+            const FVector2D FromPt = PinAnchorPoint(*From, *OutPin, FromShape);
+
+            TFunction<void(const UEdGraphPin*, TArray<FVector2D>&, TSet<const UEdGraphNode*>&)> TraceLogical;
+            TraceLogical = [&](const UEdGraphPin* CurrentInPin, TArray<FVector2D>& Poly, TSet<const UEdGraphNode*>& VisitedKnots)
+            {
+                const UEdGraphNode* TargetNode = CurrentInPin ? CurrentInPin->GetOwningNode() : nullptr;
+                if (!TargetNode || TargetNode == From || !LocalBoxes.Contains(TargetNode))
+                {
+                    return;
+                }
+                if (const UK2Node_Knot* Knot = Cast<UK2Node_Knot>(TargetNode))
+                {
+                    if (VisitedKnots.Contains(Knot))
+                    {
+                        return;
+                    }
+                    VisitedKnots.Add(Knot);
+                    const FVector2D KnotCenter = LocalBoxes[Knot].GetCenter();
+                    Poly.Add(KnotCenter);
+                    if (const UEdGraphPin* KnotOut = Knot->GetOutputPin())
+                    {
+                        for (const UEdGraphPin* NextIn : KnotOut->LinkedTo)
+                        {
+                            TraceLogical(NextIn, Poly, VisitedKnots);
+                        }
+                    }
+                    Poly.Pop(EAllowShrinking::No);
+                    VisitedKnots.Remove(Knot);
+                    return;
+                }
+                if (!InScope(From) && !InScope(TargetNode))
+                {
+                    return;
+                }
+                const FVector2D ToPt = PinAnchorPoint(*TargetNode, *CurrentInPin, Shapes[TargetNode]);
+                Poly.Add(ToPt);
+
+                const double DirectLength = (ToPt - FromPt).Size();
+                double TotalPathLength = 0.0;
+                int32 Reversals = 0;
+                int32 PrevSignX = 0;
+                int32 PrevSignY = 0;
+                for (int32 Seg = 0; Seg + 1 < Poly.Num(); ++Seg)
+                {
+                    const FVector2D SegDelta = Poly[Seg + 1] - Poly[Seg];
+                    TotalPathLength += SegDelta.Size();
+                    const int32 SignX = FMath::Abs(SegDelta.X) > 12.0 ? (SegDelta.X > 0.0 ? 1 : -1) : 0;
+                    const int32 SignY = FMath::Abs(SegDelta.Y) > 12.0 ? (SegDelta.Y > 0.0 ? 1 : -1) : 0;
+                    if (SignX != 0 && PrevSignX != 0 && SignX != PrevSignX)
+                    {
+                        ++Reversals;
+                    }
+                    if (SignY != 0 && PrevSignY != 0 && SignY != PrevSignY)
+                    {
+                        ++Reversals;
+                    }
+                    if (SignX != 0) { PrevSignX = SignX; }
+                    if (SignY != 0) { PrevSignY = SignY; }
+                }
+                const double DetourLength = FMath::Max(0.0, TotalPathLength - DirectLength);
+                const int32 KnotCount = FMath::Max(0, Poly.Num() - 2);
+                if (!bExec && !bDelegate)
+                {
+                    Report.MaxLogicalDataPathLength = FMath::Max(Report.MaxLogicalDataPathLength, TotalPathLength);
+                    Report.TotalDataReversalCount += Reversals;
+                    if (TotalPathLength > 900.0 || DetourLength > 240.0 || Reversals > 0)
+                    {
+                        ++Report.LogicalLongDataEdgeCount;
+                    }
+                }
+                if (TotalPathLength > 750.0 || DetourLength > 120.0 || Reversals > 0)
+                {
+                    FLogicalEdgeMetric Metric;
+                    Metric.EdgeType = EdgeType;
+                    Metric.FromGuid = From->NodeGuid.ToString();
+                    Metric.FromTitle = From->GetNodeTitle(ENodeTitleType::ListView).ToString();
+                    Metric.FromPin = OutPin->PinName.ToString();
+                    Metric.ToGuid = TargetNode->NodeGuid.ToString();
+                    Metric.ToTitle = TargetNode->GetNodeTitle(ENodeTitleType::ListView).ToString();
+                    Metric.ToPin = CurrentInPin->PinName.ToString();
+                    Metric.DirectLength = DirectLength;
+                    Metric.TotalPathLength = TotalPathLength;
+                    Metric.DetourLength = DetourLength;
+                    Metric.KnotCount = KnotCount;
+                    Metric.ReversalCount = Reversals;
+                    Report.WorstLogicalEdges.Add(MoveTemp(Metric));
+                }
+                Poly.Pop(EAllowShrinking::No);
+            };
+
+            TArray<FVector2D> Poly;
+            Poly.Add(FromPt);
+            TSet<const UEdGraphNode*> VisitedKnots;
+            for (const UEdGraphPin* NextIn : OutPin->LinkedTo)
+            {
+                TraceLogical(NextIn, Poly, VisitedKnots);
+            }
+        }
+    }
+    Report.WorstLogicalEdges.StableSort([](const FLogicalEdgeMetric& A, const FLogicalEdgeMetric& B)
+    {
+        if (A.ReversalCount != B.ReversalCount)
+        {
+            return A.ReversalCount > B.ReversalCount;
+        }
+        if (!FMath::IsNearlyEqual(A.DetourLength, B.DetourLength, 1.0))
+        {
+            return A.DetourLength > B.DetourLength;
+        }
+        return A.TotalPathLength > B.TotalPathLength;
+    });
+    if (Report.WorstLogicalEdges.Num() > 15)
+    {
+        Report.WorstLogicalEdges.SetNum(15);
+    }
 
     // 4. Unused pure node groups.
     const TArray<TArray<UEdGraphNode*>> Unused = FindUnusedPureGroups(Graph);
