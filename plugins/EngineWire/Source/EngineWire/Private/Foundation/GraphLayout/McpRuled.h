@@ -49,14 +49,17 @@ struct FLink
     int32 ToPin = 0;
     bool bExec = false;
     bool bDelegate = false;
+    /** True when this data link previously ran through collapsed auto-knots and should be re-scored even during local layout. */
+    bool bWasAutoRouted = false;
 };
 
-/** A row break: the exec wire Links[Link] runs through reroutes centred at A (right of the row) then B (left of the next). */
+/** A routed wire break: runs through reroutes centred at A (and B unless bSingleKnot is true). */
 struct FRowBreak
 {
     int32 Link = INDEX_NONE;
     FVector2D A = FVector2D::ZeroVector;
     FVector2D B = FVector2D::ZeroVector;
+    bool bSingleKnot = false;
 };
 
 struct FParams

@@ -18,6 +18,7 @@
 #include "K2Node_Self.h"
 #include "K2Node_VariableGet.h"
 #include "Kismet/KismetMathLibrary.h"
+#include "UObject/Package.h"
 
 namespace McpGraphLayoutDiag
 {
@@ -409,13 +410,15 @@ void MarkAutoLayoutKnot(UK2Node_Knot* Knot)
 namespace
 {
 int32 CollapseAutoKnotsInternal(UEdGraph* Graph, bool bExecOnly, const TSet<UEdGraphNode*>* ScopeNodes,
-                                TArray<FGuid>* OutRemovedGuids)
+                                TArray<FGuid>* OutRemovedGuids,
+                                TArray<TPair<UEdGraphPin*, UEdGraphPin*>>* OutAffectedEdges)
 {
     if (!Graph)
     {
         return 0;
     }
-    TArray<UK2Node_Knot*> Candidates;
+    TSet<UK2Node_Knot*> MatchingAutoKnots;
+    TArray<UK2Node_Knot*> OrderedAutoKnots;
     for (UEdGraphNode* Node : Graph->Nodes)
     {
         UK2Node_Knot* Knot = Cast<UK2Node_Knot>(Node);
@@ -435,35 +438,97 @@ int32 CollapseAutoKnotsInternal(UEdGraph* Graph, bool bExecOnly, const TSet<UEdG
         {
             continue;
         }
-        if (ScopeNodes)
+        MatchingAutoKnots.Add(Knot);
+        OrderedAutoKnots.Add(Knot);
+    }
+    if (OrderedAutoKnots.Num() == 0)
+    {
+        return 0;
+    }
+
+    TArray<UK2Node_Knot*> Candidates;
+    if (!ScopeNodes)
+    {
+        Candidates = MoveTemp(OrderedAutoKnots);
+    }
+    else
+    {
+        // Whole-chain invalidation: if any endpoint or auto-knot in a connected auto-knot chain
+        // (including multi-hop pairs and shared trunks) touches ScopeNodes, collapse the entire
+        // auto-knot chain together. Manual knots are not in MatchingAutoKnots and act as hard boundaries.
+        TSet<UK2Node_Knot*> Affected;
+        TArray<UK2Node_Knot*> Open;
+        for (UK2Node_Knot* Knot : OrderedAutoKnots)
         {
             bool bTouchesScope = ScopeNodes->Contains(Knot);
-            for (const UEdGraphPin* Linked : InPin->LinkedTo)
+            if (!bTouchesScope)
             {
-                if (Linked && ScopeNodes->Contains(Linked->GetOwningNode()))
+                for (const UEdGraphPin* Linked : Knot->GetInputPin()->LinkedTo)
                 {
-                    bTouchesScope = true;
-                    break;
-                }
-            }
-            for (const UEdGraphPin* Linked : OutPin->LinkedTo)
-            {
-                if (Linked && ScopeNodes->Contains(Linked->GetOwningNode()))
-                {
-                    bTouchesScope = true;
-                    break;
+                    if (Linked && ScopeNodes->Contains(Linked->GetOwningNode()))
+                    {
+                        bTouchesScope = true;
+                        break;
+                    }
                 }
             }
             if (!bTouchesScope)
             {
-                continue;
+                for (const UEdGraphPin* Linked : Knot->GetOutputPin()->LinkedTo)
+                {
+                    if (Linked && ScopeNodes->Contains(Linked->GetOwningNode()))
+                    {
+                        bTouchesScope = true;
+                        break;
+                    }
+                }
+            }
+            if (bTouchesScope && !Affected.Contains(Knot))
+            {
+                Affected.Add(Knot);
+                Open.Add(Knot);
             }
         }
-        Candidates.Add(Knot);
+        while (Open.Num() > 0)
+        {
+            UK2Node_Knot* Current = Open.Pop(EAllowShrinking::No);
+            const auto VisitPin = [&](const UEdGraphPin* Pin)
+            {
+                if (!Pin)
+                {
+                    return;
+                }
+                for (const UEdGraphPin* Linked : Pin->LinkedTo)
+                {
+                    UK2Node_Knot* Neighbor = Linked ? Cast<UK2Node_Knot>(Linked->GetOwningNode()) : nullptr;
+                    if (Neighbor && MatchingAutoKnots.Contains(Neighbor) && !Affected.Contains(Neighbor))
+                    {
+                        Affected.Add(Neighbor);
+                        Open.Add(Neighbor);
+                    }
+                }
+            };
+            VisitPin(Current->GetInputPin());
+            VisitPin(Current->GetOutputPin());
+        }
+        for (UK2Node_Knot* Knot : OrderedAutoKnots)
+        {
+            if (Affected.Contains(Knot))
+            {
+                Candidates.Add(Knot);
+            }
+        }
     }
     if (Candidates.Num() == 0)
     {
         return 0;
+    }
+
+    TSet<UEdGraphNode*> CandidateNodes;
+    CandidateNodes.Reserve(Candidates.Num());
+    for (UK2Node_Knot* Knot : Candidates)
+    {
+        CandidateNodes.Add(Knot);
     }
 
     Graph->Modify();
@@ -492,13 +557,21 @@ int32 CollapseAutoKnotsInternal(UEdGraph* Graph, bool bExecOnly, const TSet<UEdG
                 }
                 Source->GetOwningNode()->Modify();
                 Target->GetOwningNode()->Modify();
-                if (Schema)
+                bool bConnected = Source->LinkedTo.Contains(Target);
+                if (!bConnected && Schema)
                 {
-                    Schema->TryCreateConnection(Source, Target);
+                    bConnected = Schema->TryCreateConnection(Source, Target) || Source->LinkedTo.Contains(Target);
                 }
-                else
+                if (!bConnected)
                 {
+                    // Never silently drop a previously valid wire when collapsing an auto-knot.
                     Source->MakeLinkTo(Target);
+                }
+                if (OutAffectedEdges &&
+                    !CandidateNodes.Contains(Source->GetOwningNode()) &&
+                    !CandidateNodes.Contains(Target->GetOwningNode()))
+                {
+                    OutAffectedEdges->AddUnique(TPair<UEdGraphPin*, UEdGraphPin*>(Source, Target));
                 }
             }
         }
@@ -515,12 +588,13 @@ int32 CollapseAutoKnotsInternal(UEdGraph* Graph, bool bExecOnly, const TSet<UEdG
 
 int32 CollapseAutoExecKnots(UEdGraph* Graph, const TSet<UEdGraphNode*>* ScopeNodes, TArray<FGuid>* OutRemovedGuids)
 {
-    return CollapseAutoKnotsInternal(Graph, /*bExecOnly=*/true, ScopeNodes, OutRemovedGuids);
+    return CollapseAutoKnotsInternal(Graph, /*bExecOnly=*/true, ScopeNodes, OutRemovedGuids, nullptr);
 }
 
-int32 CollapseAutoDataKnots(UEdGraph* Graph, const TSet<UEdGraphNode*>* ScopeNodes, TArray<FGuid>* OutRemovedGuids)
+int32 CollapseAutoDataKnots(UEdGraph* Graph, const TSet<UEdGraphNode*>* ScopeNodes, TArray<FGuid>* OutRemovedGuids,
+                            TArray<TPair<UEdGraphPin*, UEdGraphPin*>>* OutAffectedEdges)
 {
-    return CollapseAutoKnotsInternal(Graph, /*bExecOnly=*/false, ScopeNodes, OutRemovedGuids);
+    return CollapseAutoKnotsInternal(Graph, /*bExecOnly=*/false, ScopeNodes, OutRemovedGuids, OutAffectedEdges);
 }
 
 TArray<FString> BuildSemanticTopologyFingerprint(const UEdGraph* Graph)
@@ -607,6 +681,204 @@ TArray<FString> BuildSemanticTopologyFingerprint(const UEdGraph* Graph)
     }
     Rows.Sort();
     return Rows;
+}
+
+FTopologyDiff DiffTopologyFingerprints(const TArray<FString>& Before, const TArray<FString>& After)
+{
+    FTopologyDiff Diff;
+    int32 I = 0;
+    int32 J = 0;
+    while (I < Before.Num() && J < After.Num())
+    {
+        if (Before[I] == After[J])
+        {
+            ++I;
+            ++J;
+        }
+        else if (Before[I] < After[J])
+        {
+            if (Diff.FirstMissing.IsEmpty())
+            {
+                Diff.FirstMissing = Before[I];
+            }
+            ++Diff.MissingCount;
+            ++I;
+        }
+        else
+        {
+            if (Diff.FirstUnexpected.IsEmpty())
+            {
+                Diff.FirstUnexpected = After[J];
+            }
+            ++Diff.UnexpectedCount;
+            ++J;
+        }
+    }
+    while (I < Before.Num())
+    {
+        if (Diff.FirstMissing.IsEmpty())
+        {
+            Diff.FirstMissing = Before[I];
+        }
+        ++Diff.MissingCount;
+        ++I;
+    }
+    while (J < After.Num())
+    {
+        if (Diff.FirstUnexpected.IsEmpty())
+        {
+            Diff.FirstUnexpected = After[J];
+        }
+        ++Diff.UnexpectedCount;
+        ++J;
+    }
+    return Diff;
+}
+
+FGraphLayoutSnapshot FGraphLayoutSnapshot::Capture(UEdGraph* Graph)
+{
+    FGraphLayoutSnapshot Snapshot;
+    if (!Graph)
+    {
+        return Snapshot;
+    }
+    if (const UPackage* Package = Graph->GetOutermost())
+    {
+        Snapshot.bPackageWasDirty = Package->IsDirty();
+    }
+    Snapshot.Nodes.Reserve(Graph->Nodes.Num());
+    for (UEdGraphNode* Node : Graph->Nodes)
+    {
+        if (!Node)
+        {
+            continue;
+        }
+        FNodeState State;
+        State.Node = Node;
+        State.PosX = Node->NodePosX;
+        State.PosY = Node->NodePosY;
+        if (const UEdGraphNode_Comment* Comment = Cast<UEdGraphNode_Comment>(Node))
+        {
+            State.bIsComment = true;
+            State.CommentWidth = Comment->NodeWidth;
+            State.CommentHeight = Comment->NodeHeight;
+        }
+        Snapshot.Nodes.Add(State);
+        for (UEdGraphPin* Pin : Node->Pins)
+        {
+            if (!Pin)
+            {
+                continue;
+            }
+            Snapshot.Pins.Add({Pin, Pin->PinType});
+            if (Pin->Direction == EGPD_Output)
+            {
+                for (UEdGraphPin* Target : Pin->LinkedTo)
+                {
+                    if (Target && Target->GetOwningNode())
+                    {
+                        Snapshot.Links.Emplace(Pin, Target);
+                    }
+                }
+            }
+        }
+    }
+    Snapshot.bCaptured = true;
+    return Snapshot;
+}
+
+bool FGraphLayoutSnapshot::Restore(UEdGraph* Graph) const
+{
+    if (!Graph || !bCaptured)
+    {
+        return false;
+    }
+    TSet<UEdGraphNode*> OriginalSet;
+    OriginalSet.Reserve(Nodes.Num());
+    for (const FNodeState& State : Nodes)
+    {
+        if (State.Node)
+        {
+            OriginalSet.Add(State.Node);
+        }
+    }
+
+    // 1. Remove any nodes added during the aborted layout (auto-knots, localized getters, etc.).
+    TArray<UEdGraphNode*> AddedNodes;
+    for (UEdGraphNode* LiveNode : Graph->Nodes)
+    {
+        if (LiveNode && !OriginalSet.Contains(LiveNode))
+        {
+            AddedNodes.Add(LiveNode);
+        }
+    }
+    for (UEdGraphNode* Added : AddedNodes)
+    {
+        for (UEdGraphPin* Pin : Added->Pins)
+        {
+            if (Pin)
+            {
+                Pin->BreakAllPinLinks(true);
+            }
+        }
+        Graph->RemoveNode(Added);
+    }
+
+    // 2. Re-attach any original nodes that were removed (e.g. collapsed auto-knots).
+    TSet<UEdGraphNode*> LiveSet(Graph->Nodes);
+    for (const FNodeState& State : Nodes)
+    {
+        if (State.Node && !LiveSet.Contains(State.Node))
+        {
+            Graph->AddNode(State.Node, /*bUserAction=*/false, /*bSelectNewNode=*/false);
+            LiveSet.Add(State.Node);
+        }
+    }
+
+    // 3. Reset all pin link arrays and restore exact pin types before re-linking.
+    for (const FPinState& PinState : Pins)
+    {
+        if (PinState.Pin)
+        {
+            PinState.Pin->LinkedTo.Reset();
+            PinState.Pin->PinType = PinState.PinType;
+        }
+    }
+
+    // 4. Restore exact original pin links without triggering schema conversion side-effects.
+    for (const TPair<UEdGraphPin*, UEdGraphPin*>& Link : Links)
+    {
+        if (Link.Key && Link.Value)
+        {
+            Link.Key->MakeLinkTo(Link.Value);
+        }
+    }
+
+    // 5. Restore exact node coordinates and comment box dimensions.
+    for (const FNodeState& State : Nodes)
+    {
+        if (!State.Node)
+        {
+            continue;
+        }
+        State.Node->NodePosX = State.PosX;
+        State.Node->NodePosY = State.PosY;
+        if (State.bIsComment)
+        {
+            if (UEdGraphNode_Comment* Comment = Cast<UEdGraphNode_Comment>(State.Node))
+            {
+                Comment->NodeWidth = State.CommentWidth;
+                Comment->NodeHeight = State.CommentHeight;
+            }
+        }
+    }
+
+    Graph->NotifyGraphChanged();
+    if (UPackage* Package = Graph->GetOutermost())
+    {
+        Package->SetDirtyFlag(bPackageWasDirty);
+    }
+    return true;
 }
 
 TArray<TArray<UEdGraphNode*>> FindUnusedPureGroups(const UEdGraph* Graph, const TSet<UEdGraphNode*>* Ignore)

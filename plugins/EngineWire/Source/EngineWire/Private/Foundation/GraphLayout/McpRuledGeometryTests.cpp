@@ -10,6 +10,7 @@
 #include "K2Node_ExecutionSequence.h"
 #include "K2Node_FunctionEntry.h"
 #include "K2Node_FunctionResult.h"
+#include "K2Node_Knot.h"
 #include "K2Node_Self.h"
 #include "K2Node_VariableGet.h"
 #include "K2Node_VariableSet.h"
@@ -718,6 +719,71 @@ bool FMcpRuledLocalizationTest::RunTest(const FString& Parameters)
         UEdGraphPin* LeftIn = FixedLeft->FindPin(TEXT("SinkA"), EGPD_Input);
         TestTrue(TEXT("FixedLeft receives a non-backward getter copy on its left"),
             LeftIn && LeftIn->LinkedTo.Num() == 1 && LeftIn->LinkedTo[0]->GetOwningNode()->NodePosX < FixedLeft->NodePosX);
+    }
+    // P1-A: Whole-chain auto-knot invalidation — partial scope touching only one end of a 2-knot auto route
+    // must collapse BOTH auto-knots together and reconnect directly, while leaving manual knots intact.
+    {
+        UEdGraph* KnotGraph = FBlueprintEditorUtils::CreateNewGraph(Blueprint, TEXT("WholeChainAutoKnotTest"),
+            UEdGraph::StaticClass(), UEdGraphSchema_K2::StaticClass());
+        Blueprint->UbergraphPages.Add(KnotGraph);
+
+        UK2Node_CallFunction* Src = NewObject<UK2Node_CallFunction>(KnotGraph);
+        Src->SetFromFunction(UKismetMathLibrary::StaticClass()->FindFunctionByName(TEXT("Add_DoubleDouble")));
+        Src->CreateNewGuid();
+        Src->AllocateDefaultPins();
+        KnotGraph->AddNode(Src, false, false);
+
+        UK2Node_CallFunction* Dst = NewObject<UK2Node_CallFunction>(KnotGraph);
+        Dst->SetFromFunction(UKismetMathLibrary::StaticClass()->FindFunctionByName(TEXT("Multiply_DoubleDouble")));
+        Dst->CreateNewGuid();
+        Dst->AllocateDefaultPins();
+        KnotGraph->AddNode(Dst, false, false);
+
+        UK2Node_Knot* KnotA = NewObject<UK2Node_Knot>(KnotGraph);
+        KnotA->CreateNewGuid();
+        KnotA->AllocateDefaultPins();
+        KnotGraph->AddNode(KnotA, false, false);
+        McpGraphLayoutDiag::MarkAutoLayoutKnot(KnotA);
+
+        UK2Node_Knot* KnotB = NewObject<UK2Node_Knot>(KnotGraph);
+        KnotB->CreateNewGuid();
+        KnotB->AllocateDefaultPins();
+        KnotGraph->AddNode(KnotB, false, false);
+        McpGraphLayoutDiag::MarkAutoLayoutKnot(KnotB);
+
+        const UEdGraphSchema* Schema = KnotGraph->GetSchema();
+        UEdGraphPin* SrcOut = Src->GetReturnValuePin();
+        UEdGraphPin* DstIn = Dst->FindPin(TEXT("A"), EGPD_Input);
+        Schema->TryCreateConnection(SrcOut, KnotA->GetInputPin());
+        Schema->TryCreateConnection(KnotA->GetOutputPin(), KnotB->GetInputPin());
+        Schema->TryCreateConnection(KnotB->GetOutputPin(), DstIn);
+
+        const TArray<FString> BeforeFp = McpGraphLayoutDiag::BuildSemanticTopologyFingerprint(KnotGraph);
+        const McpGraphLayoutDiag::FGraphLayoutSnapshot Snapshot =
+            McpGraphLayoutDiag::FGraphLayoutSnapshot::Capture(KnotGraph);
+
+        // Partial scope contains only Src (1 hop from KnotA, 2 hops from KnotB).
+        TSet<UEdGraphNode*> PartialScope = {Src};
+        TArray<TPair<UEdGraphPin*, UEdGraphPin*>> AffectedEdges;
+        const int32 Collapsed = McpGraphLayoutDiag::CollapseAutoDataKnots(KnotGraph, &PartialScope, nullptr, &AffectedEdges);
+        TestEqual(TEXT("whole-chain collapse removes both auto-knots in a 2-knot chain"), Collapsed, 2);
+        TestTrue(TEXT("direct link restored between Src and Dst"), SrcOut->LinkedTo.Contains(DstIn));
+        TestEqual(TEXT("affected logical edge recorded"), AffectedEdges.Num(), 1);
+        const TArray<FString> AfterCollapseFp = McpGraphLayoutDiag::BuildSemanticTopologyFingerprint(KnotGraph);
+        TestTrue(TEXT("semantic topology unchanged after whole-chain collapse"),
+            McpGraphLayoutDiag::DiffTopologyFingerprints(BeforeFp, AfterCollapseFp).IsMatched());
+
+        // P0: Snapshot restore must bring back both removed auto-knots, exact links, and positions.
+        Src->NodePosX = 999;
+        Dst->NodePosY = 777;
+        TestTrue(TEXT("graph snapshot restores cleanly"), Snapshot.Restore(KnotGraph));
+        TestTrue(TEXT("snapshot restored KnotA"), KnotGraph->Nodes.Contains(KnotA));
+        TestTrue(TEXT("snapshot restored KnotB"), KnotGraph->Nodes.Contains(KnotB));
+        TestTrue(TEXT("snapshot restored Src->KnotA link"), SrcOut->LinkedTo.Contains(KnotA->GetInputPin()));
+        TestTrue(TEXT("snapshot restored KnotA->KnotB link"), KnotA->GetOutputPin()->LinkedTo.Contains(KnotB->GetInputPin()));
+        TestTrue(TEXT("snapshot restored KnotB->Dst link"), KnotB->GetOutputPin()->LinkedTo.Contains(DstIn));
+        TestEqual(TEXT("snapshot restored Src X"), Src->NodePosX, 0);
+        TestEqual(TEXT("snapshot restored Dst Y"), Dst->NodePosY, 0);
     }
 
     return true;

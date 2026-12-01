@@ -102,6 +102,9 @@ public:
 	/** Human detail for the refusal; empty only while genuinely recording. */
 	FString GetRefusalDetail() const;
 
+	/** Cancels the underlying FScopedTransaction if one is currently open. */
+	void Cancel();
+
 	/**
 	 * Writes an `undo` block stating plainly whether editor undo reverts this
 	 * mutation. A transaction scope name is emitted ONLY when one is recording,

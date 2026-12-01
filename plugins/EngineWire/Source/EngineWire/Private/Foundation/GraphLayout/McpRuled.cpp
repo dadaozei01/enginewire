@@ -389,7 +389,19 @@ public:
         {
             RouteBackwardExecEdges();
         }
-        if (K.bRouteLongDataEdges)
+        bool bHasReevalDataLinks = false;
+        if (!K.bRouteLongDataEdges)
+        {
+            for (const FLink& Each : P.Links)
+            {
+                if (!Each.bExec && !Each.bDelegate && Each.bWasAutoRouted)
+                {
+                    bHasReevalDataLinks = true;
+                    break;
+                }
+            }
+        }
+        if (K.bRouteLongDataEdges || bHasReevalDataLinks)
         {
             RouteLongDataEdges();
         }
@@ -1569,21 +1581,77 @@ private:
         TArray<FBox2D> Local;
         int32 Node = Start.Node;
         int32 InLink = Start.Link;
-        // Avoid wrapping a short orphan tail (e.g. 1-4 trailing Add/Set nodes at the end of a row) all the way
-        // back to X=0 when the remaining primary exec chain fits within the proportional tail-grace allowance.
+        // Flexible, structure-aware row breaking:
+        // 1. Never strand a finishing tail just because it has >5 small nodes: if the remaining primary exec
+        //    chain terminates within FinishGrace (up to 40% of MaxRowWidth), finish the row cleanly.
+        // 2. Keep tightly coupled same-group bursts together (direct data handoff, shared pure producer, or
+        //    consecutive compact registration/setter nodes) while within EffectiveGrace.
+        // 3. When already in the soft window (>=82% of MaxRowWidth) and a long chain still lies ahead, break
+        //    opportunistically at a quiet low-density boundary rather than cutting mid-calculation later.
+        const auto IsTightlyCoupled = [&](const int32 PrevNode, const int32 NextNode) -> bool
+        {
+            if (PrevNode == INDEX_NONE || NextNode == INDEX_NONE)
+            {
+                return false;
+            }
+            TSet<int32> PrevProducers;
+            for (const int32 PrevInLink : In[PrevNode])
+            {
+                const FLink& Wire = P.Links[PrevInLink];
+                if (!Wire.bExec && !Wire.bDelegate)
+                {
+                    PrevProducers.Add(Wire.From);
+                }
+            }
+            int32 NextDataInputs = 0;
+            for (const int32 NextInLink : In[NextNode])
+            {
+                const FLink& Wire = P.Links[NextInLink];
+                if (Wire.bExec || Wire.bDelegate)
+                {
+                    continue;
+                }
+                ++NextDataInputs;
+                if (Wire.From == PrevNode || PrevProducers.Contains(Wire.From))
+                {
+                    return true;
+                }
+            }
+            const bool bCompactPair =
+                P.Shapes[PrevNode].Width <= 260.0f && P.Shapes[NextNode].Width <= 260.0f &&
+                PrevProducers.Num() <= 2 && NextDataInputs <= 2;
+            return bCompactPair;
+        };
+        const auto CountLocalPureInputs = [&](const int32 TargetNode) -> int32
+        {
+            int32 PureInputs = 0;
+            for (const int32 TargetInLink : In[TargetNode])
+            {
+                const FLink& Wire = P.Links[TargetInLink];
+                if (!Wire.bExec && !Wire.bDelegate && !Done[Wire.From] && IsFree(Wire.From) && !IsExecShape(P.Shapes[Wire.From]))
+                {
+                    ++PureInputs;
+                }
+            }
+            return PureInputs;
+        };
         const auto ShouldBreakRow = [&](const int32 BreakCandidate, const float CandidateRight) -> bool
         {
-            if (Row.Num() == 0 || CandidateRight <= K.MaxRowWidth)
+            if (Row.Num() == 0)
             {
                 return false;
             }
             const float EffectiveGrace = FMath::Min(K.RowBreakTailGrace, K.MaxRowWidth * 0.30f);
-            if (EffectiveGrace <= 0.0f)
+            const float FinishGrace = FMath::Min(K.RowBreakTailGrace * 1.35f, K.MaxRowWidth * 0.40f);
+            const float SoftWindowStart = K.MaxRowWidth * 0.82f;
+            if (CandidateRight < SoftWindowStart)
             {
-                return true;
+                return false;
             }
+
+            // Measure the remaining primary exec chain from BreakCandidate (no rigid 5-node cap).
             float TailWidth = 0.0f;
-            int32 TailCount = 0;
+            bool bTailExceedsFinishGrace = false;
             int32 Cur = BreakCandidate;
             TSet<int32> Seen;
             while (Cur != INDEX_NONE && !Seen.Contains(Cur))
@@ -1593,11 +1661,11 @@ private:
                 {
                     break;
                 }
-                ++TailCount;
                 TailWidth += K.ExecGap + P.Shapes[Cur].Width;
-                if (TailCount > 5 || TailWidth > EffectiveGrace)
+                if (TailWidth > FinishGrace)
                 {
-                    return true;
+                    bTailExceedsFinishGrace = true;
+                    break;
                 }
                 int32 NextExec = INDEX_NONE;
                 int32 BestPin = TNumericLimits<int32>::Max();
@@ -1612,7 +1680,36 @@ private:
                 }
                 Cur = NextExec;
             }
-            return CandidateRight - K.MaxRowWidth > EffectiveGrace;
+
+            // If we haven't crossed MaxRowWidth yet, only break early at a quiet low-density boundary
+            // when a long chain still lies ahead.
+            if (CandidateRight <= K.MaxRowWidth)
+            {
+                if (!bTailExceedsFinishGrace || Row.Num() < 4 || EffectiveGrace <= 0.0f)
+                {
+                    return false;
+                }
+                const bool bQuietBoundary =
+                    !IsTightlyCoupled(Row.Last(), BreakCandidate) &&
+                    CountLocalPureInputs(BreakCandidate) <= 1;
+                return bQuietBoundary;
+            }
+
+            // Past MaxRowWidth: let a finishing tail complete on the current row if it fits within FinishGrace.
+            if (!bTailExceedsFinishGrace && (PrevRight + TailWidth) <= (K.MaxRowWidth + FinishGrace))
+            {
+                return false;
+            }
+
+            // Past MaxRowWidth with more work ahead: keep a tightly coupled burst together up to EffectiveGrace.
+            if (EffectiveGrace > 0.0f &&
+                CandidateRight <= (K.MaxRowWidth + EffectiveGrace) &&
+                IsTightlyCoupled(Row.Last(), BreakCandidate))
+            {
+                return false;
+            }
+
+            return true;
         };
         while (Node != INDEX_NONE)
         {
@@ -2425,8 +2522,8 @@ private:
         }
     }
 
-    // Routes long (> 600px) or node-crossing data wires through tidy orthogonal auto-knot tracks.
-    // Multi-consumer data pins (e.g. ForLoop.Index or shared pure nodes) share a vertical trunk knot at BusX.
+    // Routes obstructed, backward, or very long data wires by comparing direct (0-knot), 1-knot, and 2-knot
+    // candidates under a unified spline-aware cost function. Short/nearby unobstructed forward wires always stay direct.
     void RouteLongDataEdges()
     {
         TSet<int32> AlreadyRouted;
@@ -2434,9 +2531,11 @@ private:
         for (const FRowBreak& Existing : Breaks)
         {
             AlreadyRouted.Add(Existing.Link);
-            for (const FVector2D& Pt : {Existing.A, Existing.B})
+            const int32 PtCount = Existing.bSingleKnot ? 1 : 2;
+            const FVector2D Pts[2] = {Existing.A, Existing.B};
+            for (int32 Idx = 0; Idx < PtCount; ++Idx)
             {
-                const FVector2D At(FMath::RoundToInt(Pt.X - 16.0), FMath::RoundToInt(Pt.Y - 12.0));
+                const FVector2D At(FMath::RoundToInt(Pts[Idx].X - 16.0), FMath::RoundToInt(Pts[Idx].Y - 12.0));
                 KnotBoxes.Emplace(At, At + FVector2D(32.0, 24.0));
             }
         }
@@ -2476,9 +2575,45 @@ private:
             }
             return true;
         };
-        auto SegmentCrossesPlacedNode = [&](const FVector2D& P0, const FVector2D& P1, int32 IgnoreA, int32 IgnoreB) -> bool
+        auto SegmentIntersectsBox = [](const FVector2D& P0, const FVector2D& P1, const FBox2D& Box) -> bool
         {
             const FVector2D D = P1 - P0;
+            double TMin = 0.0, TMax = 1.0;
+            const auto Clip = [&](double Orig, double Delta, double MinB, double MaxB) -> bool
+            {
+                if (FMath::Abs(Delta) < 1e-6) { return Orig >= MinB && Orig <= MaxB; }
+                double T0 = (MinB - Orig) / Delta, T1 = (MaxB - Orig) / Delta;
+                if (T0 > T1) { Swap(T0, T1); }
+                TMin = FMath::Max(TMin, T0);
+                TMax = FMath::Min(TMax, T1);
+                return TMin <= TMax;
+            };
+            return Clip(P0.X, D.X, Box.Min.X, Box.Max.X) && Clip(P0.Y, D.Y, Box.Min.Y, Box.Max.Y);
+        };
+        // Sample a cubic Bezier matching UE's horizontal pin-exit/pin-entry spline tangent policy
+        // so obstacle detection reflects actual rendered Blueprint wires rather than straight chords.
+        auto CountSplineNodeCrossings = [&](const FVector2D& P0, const FVector2D& P1, int32 IgnoreA, int32 IgnoreB) -> int32
+        {
+            const FVector2D Delta = P1 - P0;
+            const double Tension = Delta.X >= 0.0
+                ? FMath::Clamp(Delta.X * 0.5, 48.0, 260.0)
+                : FMath::Clamp(FMath::Abs(Delta.X) * 0.35 + FMath::Abs(Delta.Y) * 0.25, 80.0, 320.0);
+            const FVector2D C0 = P0;
+            const FVector2D C1 = P0 + FVector2D(Tension, 0.0);
+            const FVector2D C2 = P1 - FVector2D(Tension, 0.0);
+            const FVector2D C3 = P1;
+            constexpr int32 Samples = 8;
+            FVector2D Poly[Samples + 1];
+            Poly[0] = C0;
+            Poly[Samples] = C3;
+            for (int32 S = 1; S < Samples; ++S)
+            {
+                const double T = static_cast<double>(S) / static_cast<double>(Samples);
+                const double U = 1.0 - T;
+                Poly[S] = (U * U * U) * C0 + (3.0 * U * U * T) * C1 + (3.0 * U * T * T) * C2 + (T * T * T) * C3;
+            }
+
+            int32 Crossings = 0;
             for (int32 Node = 0; Node < Count; ++Node)
             {
                 if (Node == IgnoreA || Node == IgnoreB || !IsPlaced(Node))
@@ -2491,22 +2626,16 @@ private:
                     continue;
                 }
                 const FBox2D Box(Raw.Min + FVector2D(6.0, 6.0), Raw.Max - FVector2D(6.0, 6.0));
-                double TMin = 0.0, TMax = 1.0;
-                const auto Clip = [&](double Orig, double Delta, double MinB, double MaxB) -> bool
+                for (int32 S = 0; S < Samples; ++S)
                 {
-                    if (FMath::Abs(Delta) < 1e-6) { return Orig >= MinB && Orig <= MaxB; }
-                    double T0 = (MinB - Orig) / Delta, T1 = (MaxB - Orig) / Delta;
-                    if (T0 > T1) { Swap(T0, T1); }
-                    TMin = FMath::Max(TMin, T0);
-                    TMax = FMath::Min(TMax, T1);
-                    return TMin <= TMax;
-                };
-                if (Clip(P0.X, D.X, Box.Min.X, Box.Max.X) && Clip(P0.Y, D.Y, Box.Min.Y, Box.Max.Y))
-                {
-                    return true;
+                    if (SegmentIntersectsBox(Poly[S], Poly[S + 1], Box))
+                    {
+                        ++Crossings;
+                        break;
+                    }
                 }
             }
-            return false;
+            return Crossings;
         };
 
         // Group candidate data links by (From, FromPin) so fanout pins can share a vertical trunk knot.
@@ -2516,13 +2645,19 @@ private:
             FVector2D FromPt = FVector2D::ZeroVector;
             FVector2D ToPt = FVector2D::ZeroVector;
             double Length = 0.0;
+            int32 DirectCrossings = 0;
+            bool bBackward = false;
         };
         TMap<uint64, TArray<FDataEdgeCandidate>> BySourcePin;
         for (int32 Link = 0; Link < P.Links.Num(); ++Link)
         {
             const FLink& Each = P.Links[Link];
-            if (Each.bExec || Each.bDelegate || AlreadyRouted.Contains(Link) ||
-                !IsPlaced(Each.From) || !IsPlaced(Each.To) || (!IsFree(Each.From) && !IsFree(Each.To)))
+            if (Each.bExec || Each.bDelegate || AlreadyRouted.Contains(Link) || !IsPlaced(Each.From) || !IsPlaced(Each.To))
+            {
+                continue;
+            }
+            const bool bEligible = (K.bRouteLongDataEdges && (IsFree(Each.From) || IsFree(Each.To))) || Each.bWasAutoRouted;
+            if (!bEligible)
             {
                 continue;
             }
@@ -2541,15 +2676,80 @@ private:
             {
                 continue;
             }
-            const bool bCrossesNode = SegmentCrossesPlacedNode(FromPt, ToPt, Each.From, Each.To);
-            const bool bLongSpan = Length > 600.0 && (bCrossesNode || FMath::Abs(ToPt.Y - FromPt.Y) > 64.0 || Length > 900.0);
-            if (!bBackward && !bLongSpan)
+            const int32 DirectCrossings = CountSplineNodeCrossings(FromPt, ToPt, Each.From, Each.To);
+            const double AbsDeltaY = FMath::Abs(ToPt.Y - FromPt.Y);
+            const bool bSteepVerticalJump = AbsDeltaY >= 480.0 && AbsDeltaY > FMath::Max(1.0, ToPt.X - FromPt.X) * 2.5;
+            // Nearby unobstructed forward wires (<= 1100px with 0 node crossings and no extreme vertical S-curve) stay direct.
+            if (!bBackward && DirectCrossings == 0 && !bSteepVerticalJump && Length <= 1100.0)
             {
                 continue;
             }
             const uint64 Key = (static_cast<uint64>(static_cast<uint32>(Each.From)) << 32) | static_cast<uint32>(Each.FromPin);
-            BySourcePin.FindOrAdd(Key).Add({Link, FromPt, ToPt, Length});
+            BySourcePin.FindOrAdd(Key).Add({Link, FromPt, ToPt, Length, DirectCrossings, bBackward});
         }
+
+        auto PointsClearOfEachOther = [](const FVector2D& A, const FVector2D& B) -> bool
+        {
+            return FMath::Abs(A.X - B.X) >= 36.0 || FMath::Abs(A.Y - B.Y) >= 28.0;
+        };
+
+        // Unified route scoring: penalizes node crossings heavily, then backward/Y-reversal U-turns, steep vertical S-curves, detour length, and knot count.
+        auto ScoreRoute = [&](const FVector2D& FromPt, const FVector2D& ToPt, const TArrayView<const FVector2D> Knots,
+                              int32 IgnoreA, int32 IgnoreB, bool bReusesSharedTrunk) -> double
+        {
+            const double MinY = FMath::Min(FromPt.Y, ToPt.Y);
+            const double MaxY = FMath::Max(FromPt.Y, ToPt.Y);
+            double PathLen = 0.0;
+            double BacktrackX = 0.0;
+            double OvershootY = 0.0;
+            int32 TotalCrossings = 0;
+
+            FVector2D Prev = FromPt;
+            for (const FVector2D& Pt : Knots)
+            {
+                PathLen += (Pt - Prev).Size();
+                if (Pt.X < Prev.X)
+                {
+                    BacktrackX += (Prev.X - Pt.X);
+                }
+                if (Pt.Y < MinY)
+                {
+                    OvershootY += (MinY - Pt.Y);
+                }
+                else if (Pt.Y > MaxY)
+                {
+                    OvershootY += (Pt.Y - MaxY);
+                }
+                TotalCrossings += CountSplineNodeCrossings(Prev, Pt, IgnoreA, IgnoreB);
+                Prev = Pt;
+            }
+            PathLen += (ToPt - Prev).Size();
+            if (ToPt.X < Prev.X)
+            {
+                BacktrackX += (Prev.X - ToPt.X);
+            }
+            TotalCrossings += CountSplineNodeCrossings(Prev, ToPt, IgnoreA, IgnoreB);
+
+            double SteepDirectPenalty = 0.0;
+            if (Knots.Num() == 0)
+            {
+                const double AbsDY = FMath::Abs(ToPt.Y - FromPt.Y);
+                if (AbsDY >= 480.0 && AbsDY > FMath::Max(1.0, ToPt.X - FromPt.X) * 2.5)
+                {
+                    SteepDirectPenalty = AbsDY * 1.25;
+                }
+            }
+
+            const double KnotPenalty = Knots.Num() == 0
+                ? 0.0
+                : (bReusesSharedTrunk ? 160.0 : 260.0) * static_cast<double>(Knots.Num());
+            return static_cast<double>(TotalCrossings) * 2000.0 +
+                   BacktrackX * 2.0 +
+                   OvershootY * 3.0 +
+                   SteepDirectPenalty +
+                   PathLen +
+                   KnotPenalty;
+        };
 
         TArray<uint64> Keys;
         BySourcePin.GetKeys(Keys);
@@ -2586,124 +2786,163 @@ private:
             for (const FDataEdgeCandidate& Cand : Edges)
             {
                 const FLink& Each = P.Links[Cand.Link];
+                // Single-consumer unobstructed forward wires (without steep vertical S-curve) up to 1400px stay direct without knots.
+                const double AbsDY = FMath::Abs(Cand.ToPt.Y - Cand.FromPt.Y);
+                const bool bSteepJump = AbsDY >= 480.0 && AbsDY > FMath::Max(1.0, Cand.ToPt.X - Cand.FromPt.X) * 2.5;
+                if (!Cand.bBackward && Cand.DirectCrossings == 0 && !bSteepJump && Edges.Num() < 2 && Cand.Length <= 1400.0)
+                {
+                    continue;
+                }
+
+                const double DirectScore = ScoreRoute(Cand.FromPt, Cand.ToPt, {}, Each.From, Each.To, false);
+                struct FBestCandidate
+                {
+                    bool bValid = false;
+                    bool bSingleKnot = false;
+                    bool bUsesSharedTrunk = false;
+                    FVector2D A = FVector2D::ZeroVector;
+                    FVector2D B = FVector2D::ZeroVector;
+                    double Score = TNumericLimits<double>::Max();
+                };
+                FBestCandidate Best;
+
+                auto ConsiderSingle = [&](const FVector2D& K1)
+                {
+                    if (!IsKnotPointFree(K1))
+                    {
+                        return;
+                    }
+                    const FVector2D Pts[1] = {K1};
+                    const double Score = ScoreRoute(Cand.FromPt, Cand.ToPt, Pts, Each.From, Each.To, false);
+                    if (Score < Best.Score)
+                    {
+                        Best = {true, true, false, K1, K1, Score};
+                    }
+                };
+                auto ConsiderPair = [&](const FVector2D& K1, const FVector2D& K2, bool bUsesShared)
+                {
+                    if (!PointsClearOfEachOther(K1, K2))
+                    {
+                        return;
+                    }
+                    if (!IsKnotPointFree(K1, bUsesShared && bSharedTrunkCommitted, &SharedTrunkPt) ||
+                        !IsKnotPointFree(K2))
+                    {
+                        return;
+                    }
+                    const FVector2D Pts[2] = {K1, K2};
+                    const double Score = ScoreRoute(Cand.FromPt, Cand.ToPt, Pts, Each.From, Each.To, bUsesShared);
+                    if (Score < Best.Score)
+                    {
+                        Best = {true, false, bUsesShared, K1, K2, Score};
+                    }
+                };
+
                 const bool bForward = Cand.ToPt.X >= Cand.FromPt.X + 40.0;
-                bool bPlaced = false;
                 if (bForward)
                 {
-                    auto PointsClearOfEachOther = [](const FVector2D& A, const FVector2D& B) -> bool
+                    // 1-knot elbow candidates (clean single turn when 1 knot clears obstacles).
+                    const double Gap = FMath::Max(36.0, static_cast<double>(K.DataGap) * 0.75);
+                    if (Cand.ToPt.X - Cand.FromPt.X >= Gap * 2.0)
                     {
-                        return FMath::Abs(A.X - B.X) >= 36.0 || FMath::Abs(A.Y - B.Y) >= 28.0;
-                    };
-                    if (bHasSharedTrunk && Cand.ToPt.X >= SharedTrunkPt.X + 48.0 &&
-                        (bSharedTrunkCommitted || IsKnotPointFree(SharedTrunkPt)))
+                        ConsiderSingle(FVector2D(Cand.FromPt.X + Gap, Cand.ToPt.Y));
+                        ConsiderSingle(FVector2D(Cand.ToPt.X - Gap, Cand.FromPt.Y));
+                    }
+                    const double MidX = (Cand.FromPt.X + Cand.ToPt.X) * 0.5;
+                    const double MidY = (Cand.FromPt.Y + Cand.ToPt.Y) * 0.5;
+                    for (int32 TryY = 1; TryY <= 8; ++TryY)
                     {
-                        for (int32 Offset = 0; Offset <= 2 && !bPlaced; ++Offset)
+                        const double DeltaY = (TryY % 2 == 1 ? 1.0 : -1.0) * ((TryY + 1) / 2) * 56.0;
+                        ConsiderSingle(FVector2D(MidX, MidY + DeltaY));
+                    }
+
+                    // 2-knot shared vertical trunk for fanout.
+                    if (bHasSharedTrunk && Cand.ToPt.X >= SharedTrunkPt.X + 48.0)
+                    {
+                        for (int32 Offset = 0; Offset <= 2; ++Offset)
                         {
                             const FVector2D CandB(SharedTrunkPt.X, Cand.ToPt.Y + Offset * 28.0);
-                            if (PointsClearOfEachOther(SharedTrunkPt, CandB) && IsKnotPointFree(CandB) &&
-                                !SegmentCrossesPlacedNode(SharedTrunkPt, CandB, Each.From, Each.To) &&
-                                !SegmentCrossesPlacedNode(CandB, Cand.ToPt, Each.From, Each.To))
-                            {
-                                Breaks.Add({Cand.Link, SharedTrunkPt, CandB});
-                                if (!bSharedTrunkCommitted)
-                                {
-                                    const FVector2D BoxA(FMath::RoundToInt(SharedTrunkPt.X - 16.0), FMath::RoundToInt(SharedTrunkPt.Y - 12.0));
-                                    KnotBoxes.Emplace(BoxA, BoxA + FVector2D(32.0, 24.0));
-                                    bSharedTrunkCommitted = true;
-                                }
-                                const FVector2D BoxB(FMath::RoundToInt(CandB.X - 16.0), FMath::RoundToInt(CandB.Y - 12.0));
-                                KnotBoxes.Emplace(BoxB, BoxB + FVector2D(32.0, 24.0));
-                                bPlaced = true;
-                            }
+                            ConsiderPair(SharedTrunkPt, CandB, /*bUsesShared=*/true);
                         }
                     }
-                    if (!bPlaced)
+
+                    // 2-knot vertical drop before consumer / mid-gap.
+                    const double PreferX = Cand.ToPt.X - FMath::Max(32.0f, K.DataGap * 0.75f);
+                    TArray<double, TInlineAllocator<8>> TryBusXs;
+                    for (int32 Try = 0; Try < 6; ++Try)
                     {
-                        // Single-consumer or blocked trunk: drop vertically before the consumer (or mid-gap when tight).
-                        const double PreferX = Cand.ToPt.X - FMath::Max(32.0f, K.DataGap * 0.75f);
-                        TArray<double, TInlineAllocator<8>> TryBusXs;
-                        for (int32 Try = 0; Try < 6; ++Try)
-                        {
-                            const double BusX = PreferX - Try * 32.0;
-                            if (BusX <= Cand.FromPt.X + 20.0) { break; }
-                            TryBusXs.Add(BusX);
-                        }
-                        if (Cand.ToPt.X - Cand.FromPt.X >= 40.0)
-                        {
-                            TryBusXs.Add((Cand.FromPt.X + Cand.ToPt.X) * 0.5);
-                        }
-                        for (const double BusX : TryBusXs)
-                        {
-                            const FVector2D CandA(BusX, Cand.FromPt.Y);
-                            const FVector2D CandB(BusX, Cand.ToPt.Y);
-                            if (PointsClearOfEachOther(CandA, CandB) && IsKnotPointFree(CandA) && IsKnotPointFree(CandB) &&
-                                !SegmentCrossesPlacedNode(Cand.FromPt, CandA, Each.From, Each.To) &&
-                                !SegmentCrossesPlacedNode(CandA, CandB, Each.From, Each.To) &&
-                                !SegmentCrossesPlacedNode(CandB, Cand.ToPt, Each.From, Each.To))
-                            {
-                                Breaks.Add({Cand.Link, CandA, CandB});
-                                const FVector2D BoxA(FMath::RoundToInt(CandA.X - 16.0), FMath::RoundToInt(CandA.Y - 12.0));
-                                const FVector2D BoxB(FMath::RoundToInt(CandB.X - 16.0), FMath::RoundToInt(CandB.Y - 12.0));
-                                KnotBoxes.Emplace(BoxA, BoxA + FVector2D(32.0, 24.0));
-                                KnotBoxes.Emplace(BoxB, BoxB + FVector2D(32.0, 24.0));
-                                bPlaced = true;
-                                break;
-                            }
-                        }
+                        const double BusX = PreferX - Try * 32.0;
+                        if (BusX <= Cand.FromPt.X + 20.0) { break; }
+                        TryBusXs.Add(BusX);
                     }
-                    if (!bPlaced && SegmentCrossesPlacedNode(Cand.FromPt, Cand.ToPt, Each.From, Each.To))
+                    TryBusXs.Add(MidX);
+                    for (const double BusX : TryBusXs)
                     {
-                        // Intervening nodes block the straight horizontal leg: route through a clear horizontal corridor above or below.
+                        ConsiderPair(FVector2D(BusX, Cand.FromPt.Y), FVector2D(BusX, Cand.ToPt.Y), false);
+                    }
+
+                    // 2-knot upper/lower horizontal corridor when intervening nodes block direct path.
+                    if (Cand.DirectCrossings > 0)
+                    {
                         const double ExitX = Cand.FromPt.X + 36.0 + (BusLaneIndex % 4) * 28.0;
                         const double EnterX = Cand.ToPt.X - 36.0;
                         if (EnterX - ExitX >= 48.0)
                         {
-                            const double MidY = (Cand.FromPt.Y + Cand.ToPt.Y) * 0.5;
-                            for (int32 TryY = 1; TryY <= 20 && !bPlaced; ++TryY)
+                            for (int32 TryY = 1; TryY <= 20; ++TryY)
                             {
                                 const double DeltaY = (TryY % 2 == 1 ? 1.0 : -1.0) * ((TryY + 1) / 2) * 56.0;
-                                const FVector2D CandA(ExitX, MidY + DeltaY);
-                                const FVector2D CandB(EnterX, MidY + DeltaY);
-                                if (PointsClearOfEachOther(CandA, CandB) && IsKnotPointFree(CandA) && IsKnotPointFree(CandB) &&
-                                    !SegmentCrossesPlacedNode(Cand.FromPt, CandA, Each.From, Each.To) &&
-                                    !SegmentCrossesPlacedNode(CandA, CandB, Each.From, Each.To) &&
-                                    !SegmentCrossesPlacedNode(CandB, Cand.ToPt, Each.From, Each.To))
-                                {
-                                    Breaks.Add({Cand.Link, CandA, CandB});
-                                    const FVector2D BoxA(FMath::RoundToInt(CandA.X - 16.0), FMath::RoundToInt(CandA.Y - 12.0));
-                                    const FVector2D BoxB(FMath::RoundToInt(CandB.X - 16.0), FMath::RoundToInt(CandB.Y - 12.0));
-                                    KnotBoxes.Emplace(BoxA, BoxA + FVector2D(32.0, 24.0));
-                                    KnotBoxes.Emplace(BoxB, BoxB + FVector2D(32.0, 24.0));
-                                    bPlaced = true;
-                                }
+                                ConsiderPair(FVector2D(ExitX, MidY + DeltaY), FVector2D(EnterX, MidY + DeltaY), false);
                             }
                         }
                     }
                 }
-                else if (Cand.FromPt.X - Cand.ToPt.X > 64.0 || SegmentCrossesPlacedNode(Cand.FromPt, Cand.ToPt, Each.From, Each.To))
+                else if (Cand.bBackward || Cand.DirectCrossings > 0)
                 {
-                    // Backward data wire: route through a clear horizontal corridor above or below intervening nodes.
+                    // Backward data wire: evaluate upper/lower horizontal corridors with FULL 3-leg obstacle checks.
                     const double ExitX = Cand.FromPt.X + 36.0 + (BusLaneIndex % 4) * 28.0;
                     const double EnterX = Cand.ToPt.X - 36.0;
-                    for (int32 TryY = 0; TryY < 16 && !bPlaced; ++TryY)
+                    for (int32 TryY = 0; TryY < 16; ++TryY)
                     {
-                        const double DeltaY = (TryY == 0) ? 0.0 : ((TryY % 2 == 1 ? 1 : -1) * ((TryY + 1) / 2) * 48.0);
-                        const FVector2D CandA(ExitX, Cand.ToPt.Y + DeltaY);
-                        const FVector2D CandB(EnterX, Cand.ToPt.Y + DeltaY);
-                        if ((FMath::Abs(CandA.X - CandB.X) >= 36.0 || FMath::Abs(CandA.Y - CandB.Y) >= 28.0) &&
-                            IsKnotPointFree(CandA) && IsKnotPointFree(CandB) &&
-                            !SegmentCrossesPlacedNode(CandA, CandB, Each.From, Each.To))
+                        const double DeltaY = (TryY == 0) ? 0.0 : ((TryY % 2 == 1 ? 1.0 : -1.0) * ((TryY + 1) / 2) * 48.0);
+                        ConsiderPair(FVector2D(ExitX, Cand.ToPt.Y + DeltaY), FVector2D(EnterX, Cand.ToPt.Y + DeltaY), false);
+                    }
+                }
+
+                // Require a clear net improvement over Direct (minimum gain gate) before adding reroute knots.
+                if (Best.bValid && Best.Score + 120.0 < DirectScore)
+                {
+                    FRowBreak Route;
+                    Route.Link = Cand.Link;
+                    Route.A = Best.A;
+                    Route.B = Best.bSingleKnot ? Best.A : Best.B;
+                    Route.bSingleKnot = Best.bSingleKnot;
+                    Breaks.Add(Route);
+
+                    if (Best.bUsesSharedTrunk)
+                    {
+                        if (!bSharedTrunkCommitted)
                         {
-                            Breaks.Add({Cand.Link, CandA, CandB});
-                            const FVector2D BoxA(FMath::RoundToInt(CandA.X - 16.0), FMath::RoundToInt(CandA.Y - 12.0));
-                            const FVector2D BoxB(FMath::RoundToInt(CandB.X - 16.0), FMath::RoundToInt(CandB.Y - 12.0));
+                            const FVector2D BoxA(FMath::RoundToInt(Best.A.X - 16.0), FMath::RoundToInt(Best.A.Y - 12.0));
                             KnotBoxes.Emplace(BoxA, BoxA + FVector2D(32.0, 24.0));
+                            bSharedTrunkCommitted = true;
+                        }
+                        if (!Best.bSingleKnot)
+                        {
+                            const FVector2D BoxB(FMath::RoundToInt(Best.B.X - 16.0), FMath::RoundToInt(Best.B.Y - 12.0));
                             KnotBoxes.Emplace(BoxB, BoxB + FVector2D(32.0, 24.0));
-                            bPlaced = true;
+                        }
+                    }
+                    else
+                    {
+                        const FVector2D BoxA(FMath::RoundToInt(Best.A.X - 16.0), FMath::RoundToInt(Best.A.Y - 12.0));
+                        KnotBoxes.Emplace(BoxA, BoxA + FVector2D(32.0, 24.0));
+                        if (!Best.bSingleKnot)
+                        {
+                            const FVector2D BoxB(FMath::RoundToInt(Best.B.X - 16.0), FMath::RoundToInt(Best.B.Y - 12.0));
+                            KnotBoxes.Emplace(BoxB, BoxB + FVector2D(32.0, 24.0));
                         }
                     }
                 }
-                (void)Each;
             }
             ++BusLaneIndex;
         }

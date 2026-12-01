@@ -397,8 +397,14 @@ bool ArrangeNodes(FActionContext& Context)
     TArray<UEdGraphNode*> UpdatedComments;
     bool bTopologyMatched = true;
     {
-        // Include comments in transaction object set so undo restores comment box refits too.
+        // Snapshot the full graph state before any mutation so rollback restores nodes, knots,
+        // pin links, comment dimensions, and package dirty state without relying on editor undo.
+        const McpGraphLayoutDiag::FGraphLayoutSnapshot PreLayoutSnapshot =
+            McpGraphLayoutDiag::FGraphLayoutSnapshot::Capture(Context.TargetGraph);
+
+        // Include the graph and comments in transaction object set so undo restores node additions/removals and comment refits.
         TArray<UObject*> TxObjects = Nodes;
+        TxObjects.AddUnique(Context.TargetGraph);
         for (const McpGraphLayoutDiag::FCommentGroup& Group : OriginalComments)
         {
             if (Group.Comment)
@@ -406,8 +412,8 @@ bool ArrangeNodes(FActionContext& Context)
                 TxObjects.AddUnique(Group.Comment);
             }
         }
-        const FMcpScopedEditorTransaction Transaction(FText::FromString(TEXT("Arrange Nodes")),
-                                                      EMcpMutationDurability::EditorStateOnly, TxObjects);
+        FMcpScopedEditorTransaction Transaction(FText::FromString(TEXT("Arrange Nodes")),
+                                                EMcpMutationDurability::EditorStateOnly, TxObjects);
         GraphBatch::FBatchState State;
         if (bBeside)
         {
@@ -424,12 +430,9 @@ bool ArrangeNodes(FActionContext& Context)
             int32 ObstacleHits = 0;
             if (!McpGraphLayoutDiag::ShiftBlockClearOfObstacles(Context.TargetGraph, Listed, BeforeBoxes, OriginalComments, ObstacleHits))
             {
-                for (const TPair<UEdGraphNode*, FIntPoint>& Entry : Original)
-                {
-                    Entry.Key->NodePosX = Entry.Value.X;
-                    Entry.Key->NodePosY = Entry.Value.Y;
-                }
-                Context.SendError(TEXT("layered: no clear spot for the selection without moving unselected nodes or comments; positions restored. Use ruled or widen the selection."),
+                PreLayoutSnapshot.Restore(Context.TargetGraph);
+                Transaction.Cancel();
+                Context.SendError(TEXT("layered: no clear spot for the selection without moving unselected nodes or comments; graph fully restored. Use ruled or widen the selection."),
                                   TEXT("LAYOUT_COLLISION"));
                 return true;
             }
@@ -449,26 +452,48 @@ bool ArrangeNodes(FActionContext& Context)
                                   nullptr, &UpdatedComments);
             if (!Failure.IsEmpty())
             {
+                PreLayoutSnapshot.Restore(Context.TargetGraph);
+                Transaction.Cancel();
                 Context.SendError(Failure, TEXT("LAYOUT_COLLISION"));
                 return true;
             }
         }
 
         const TArray<FString> AfterFingerprint = McpGraphLayoutDiag::BuildSemanticTopologyFingerprint(Context.TargetGraph);
-        bTopologyMatched = (BeforeFingerprint == AfterFingerprint);
+        const McpGraphLayoutDiag::FTopologyDiff Diff =
+            McpGraphLayoutDiag::DiffTopologyFingerprints(BeforeFingerprint, AfterFingerprint);
+        bTopologyMatched = Diff.IsMatched();
         if (!bTopologyMatched)
         {
-            for (const TPair<UEdGraphNode*, FIntPoint>& Entry : Original)
+            PreLayoutSnapshot.Restore(Context.TargetGraph);
+            Transaction.Cancel();
+            const bool bRollbackVerified =
+                (McpGraphLayoutDiag::BuildSemanticTopologyFingerprint(Context.TargetGraph) == BeforeFingerprint);
+            FString DiffDetail;
+            if (!Diff.FirstMissing.IsEmpty())
             {
-                if (Entry.Key && Context.TargetGraph->Nodes.Contains(Entry.Key))
-                {
-                    Entry.Key->NodePosX = Entry.Value.X;
-                    Entry.Key->NodePosY = Entry.Value.Y;
-                }
+                DiffDetail += FString::Printf(TEXT(" First missing edge: %s."), *Diff.FirstMissing);
+            }
+            if (!Diff.FirstUnexpected.IsEmpty())
+            {
+                DiffDetail += FString::Printf(TEXT(" First unexpected edge: %s."), *Diff.FirstUnexpected);
             }
             Result->SetStringField(TEXT("layoutStatus"), TEXT("rolled_back"));
-            Context.SendError(TEXT("Layout aborted because logical pin topology changed unexpectedly; positions restored."),
-                              TEXT("TOPOLOGY_MISMATCH"));
+            Result->SetBoolField(TEXT("rollbackVerified"), bRollbackVerified);
+            if (!Diff.FirstMissing.IsEmpty())
+            {
+                Result->SetStringField(TEXT("firstMissingEdge"), Diff.FirstMissing);
+            }
+            if (!Diff.FirstUnexpected.IsEmpty())
+            {
+                Result->SetStringField(TEXT("firstUnexpectedEdge"), Diff.FirstUnexpected);
+            }
+            Context.SendError(
+                FString::Printf(TEXT("Layout aborted because logical pin topology changed unexpectedly (missing=%d, unexpected=%d); graph fully restored (verified=%s).%s"),
+                                Diff.MissingCount, Diff.UnexpectedCount,
+                                bRollbackVerified ? TEXT("true") : TEXT("false"),
+                                *DiffDetail),
+                TEXT("TOPOLOGY_MISMATCH"));
             return true;
         }
 

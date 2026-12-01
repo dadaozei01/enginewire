@@ -1069,10 +1069,16 @@ float LayoutNodes(UEdGraph* Graph, const TArray<UEdGraphNode*>& Free, const FVec
         return NoneBottom;
     }
     TSet<UEdGraphNode*> FreeSet(Free);
+    TSet<TPair<UEdGraphPin*, UEdGraphPin*>> CollapsedDataEdgeSet;
     if (Params.bCollapseAutoExecKnots && !Params.bPreviewOnly)
     {
         McpGraphLayoutDiag::CollapseAutoExecKnots(Graph, &FreeSet);
-        McpGraphLayoutDiag::CollapseAutoDataKnots(Graph, &FreeSet);
+        TArray<TPair<UEdGraphPin*, UEdGraphPin*>> CollapsedDataEdges;
+        McpGraphLayoutDiag::CollapseAutoDataKnots(Graph, &FreeSet, nullptr, &CollapsedDataEdges);
+        for (const TPair<UEdGraphPin*, UEdGraphPin*>& Edge : CollapsedDataEdges)
+        {
+            CollapsedDataEdgeSet.Add(Edge);
+        }
         // Prune any collapsed auto-knot pointers from FreeSet.
         TSet<UEdGraphNode*> GraphNodeSet(Graph->Nodes);
         for (auto It = FreeSet.CreateIterator(); It; ++It)
@@ -1187,7 +1193,8 @@ float LayoutNodes(UEdGraph* Graph, const TArray<UEdGraphNode*>& Free, const FVec
                     {
                         continue;
                     }
-                    Problem.Links.Add({From, PinAt, *To, ToPin, bExec, bDelegate});
+                    const bool bWasAutoRouted = !bExec && CollapsedDataEdgeSet.Contains(TPair<UEdGraphPin*, UEdGraphPin*>(Outputs[PinAt], Linked));
+                    Problem.Links.Add({From, PinAt, *To, ToPin, bExec, bDelegate, bWasAutoRouted});
                     Wires.Emplace(Outputs[PinAt], Linked);
                 }
             }
@@ -1207,6 +1214,39 @@ float LayoutNodes(UEdGraph* Graph, const TArray<UEdGraphNode*>& Free, const FVec
     else
     {
         Solution = Solve(Problem, Params);
+    }
+    if (Params.bAllowMovingExisting && Params.bCollapseAutoExecKnots && !Params.bPreviewOnly)
+    {
+        // If MakeRoom/push moved any fixed node that is an auto-knot or directly connected to an
+        // untouched auto-knot chain, invalidate those whole auto-knot chains and re-solve so a
+        // 2-knot route can never be half-shifted into a U-turn bend.
+        TSet<UEdGraphNode*> PushedFixedScope;
+        for (int32 NodeIdx = 0; NodeIdx < Nodes.Num(); ++NodeIdx)
+        {
+            if (!Problem.Free[NodeIdx] && !Solution.Pos[NodeIdx].Equals(Problem.Pos[NodeIdx], 0.5))
+            {
+                PushedFixedScope.Add(Nodes[NodeIdx]);
+            }
+        }
+        if (PushedFixedScope.Num() > 0)
+        {
+            const int32 RemovedExtraExec = McpGraphLayoutDiag::CollapseAutoExecKnots(Graph, &PushedFixedScope);
+            const int32 RemovedExtraData = McpGraphLayoutDiag::CollapseAutoDataKnots(Graph, &PushedFixedScope);
+            if (RemovedExtraExec > 0 || RemovedExtraData > 0)
+            {
+                TArray<UEdGraphNode*> SurvivingFree;
+                TSet<UEdGraphNode*> LiveGraphNodes(Graph->Nodes);
+                for (UEdGraphNode* FreeNode : Free)
+                {
+                    if (FreeNode && LiveGraphNodes.Contains(FreeNode))
+                    {
+                        SurvivingFree.Add(FreeNode);
+                    }
+                }
+                return LayoutNodes(Graph, SurvivingFree, Origin, OutAdded, Ignore, Params, OutFailure,
+                                   OutPreviewPositions, OutUpdatedComments);
+            }
+        }
     }
     enum class ECopyKind : uint8
     {
@@ -1624,12 +1664,14 @@ float LayoutNodes(UEdGraph* Graph, const TArray<UEdGraphNode*>& Free, const FVec
         TSet<FString> RoutedPoints;
         for (const FRowBreak& Break : Solution.Breaks)
         {
-            int32 PointIndex = 0;
-            for (const FVector2D& Centre : {Break.A, Break.B})
+            const int32 PointCount = Break.bSingleKnot ? 1 : 2;
+            const FVector2D Points[2] = {Break.A, Break.B};
+            for (int32 PointIndex = 0; PointIndex < PointCount; ++PointIndex)
             {
+                const FVector2D& Centre = Points[PointIndex];
                 // Completion wires sharing an identical last knot and target share that knot. The
                 // source-side knots stay distinct. Use rounded geometry, exactly as MakeKnot does.
-                const bool bLast = PointIndex++ == 1;
+                const bool bLast = !Break.bSingleKnot && (PointIndex == 1);
                 const FString Key = RouteKey(Break, bLast, Centre);
                 if (RoutedPoints.Contains(Key)) { continue; }
                 RoutedPoints.Add(Key);
@@ -1752,9 +1794,22 @@ float LayoutNodes(UEdGraph* Graph, const TArray<UEdGraphNode*>& Free, const FVec
             Nodes[Node]->NodePosY = FMath::RoundToInt(Solution.Pos[Node].Y);
         }
     }
-    // A broken row's white wire runs down to the next row through two reroutes in the gap between them.
+    // Materialize planned reroute breaks (1-knot or 2-knot), verifying every connection so a failed
+    // schema connection never silently drops a wire.
     const UEdGraphSchema* Schema = Graph->GetSchema();
     TMap<FString, UK2Node_Knot*> RoutedPoints;
+    const auto EnsureConnected = [Schema](UEdGraphPin* FromPin, UEdGraphPin* ToPin) -> bool
+    {
+        if (!FromPin || !ToPin)
+        {
+            return false;
+        }
+        if (FromPin->LinkedTo.Contains(ToPin))
+        {
+            return true;
+        }
+        return Schema && (Schema->TryCreateConnection(FromPin, ToPin) || FromPin->LinkedTo.Contains(ToPin));
+    };
     for (const FRowBreak& Break : Solution.Breaks)
     {
         UEdGraphPin* Source = Wires[Break.Link].Key;
@@ -1764,17 +1819,58 @@ float LayoutNodes(UEdGraph* Graph, const TArray<UEdGraphNode*>& Free, const FVec
             continue;
         }
         const FString StartKey = RouteKey(Break, false, Break.A);
-        const FString EndKey = RouteKey(Break, true, Break.B);
         UK2Node_Knot* A = RoutedPoints.FindRef(StartKey);
-        UK2Node_Knot* B = RoutedPoints.FindRef(EndKey);
         const bool bNewStart = A == nullptr;
-        const bool bNewEnd = B == nullptr;
         if (bNewStart) { A = MakeKnot(*Graph, Break.A); RoutedPoints.Add(StartKey, A); }
+
+        if (Break.bSingleKnot)
+        {
+            Source->BreakLinkTo(Target);
+            const bool bOkStart = EnsureConnected(Source, A->GetInputPin());
+            const bool bOkEnd = bOkStart && EnsureConnected(A->GetOutputPin(), Target);
+            if (!bOkEnd)
+            {
+                if (bNewStart)
+                {
+                    A->BreakAllNodeLinks();
+                    Graph->RemoveNode(A);
+                    RoutedPoints.Remove(StartKey);
+                }
+                Source->MakeLinkTo(Target);
+                continue;
+            }
+            if (OutAdded && bNewStart)
+            {
+                OutAdded->Add(A);
+            }
+            continue;
+        }
+
+        const FString EndKey = RouteKey(Break, true, Break.B);
+        UK2Node_Knot* B = RoutedPoints.FindRef(EndKey);
+        const bool bNewEnd = B == nullptr;
         if (bNewEnd) { B = MakeKnot(*Graph, Break.B); RoutedPoints.Add(EndKey, B); }
         Source->BreakLinkTo(Target);
-        Schema->TryCreateConnection(Source, A->GetInputPin());
-        if (bNewStart || bNewEnd) { Schema->TryCreateConnection(A->GetOutputPin(), B->GetInputPin()); }
-        if (bNewEnd) { Schema->TryCreateConnection(B->GetOutputPin(), Target); }
+        const bool bOkStart = EnsureConnected(Source, A->GetInputPin());
+        const bool bOkMid = bOkStart && (!(bNewStart || bNewEnd) || EnsureConnected(A->GetOutputPin(), B->GetInputPin()));
+        const bool bOkEnd = bOkMid && (!bNewEnd || EnsureConnected(B->GetOutputPin(), Target));
+        if (!bOkEnd)
+        {
+            if (bNewStart)
+            {
+                A->BreakAllNodeLinks();
+                Graph->RemoveNode(A);
+                RoutedPoints.Remove(StartKey);
+            }
+            if (bNewEnd)
+            {
+                B->BreakAllNodeLinks();
+                Graph->RemoveNode(B);
+                RoutedPoints.Remove(EndKey);
+            }
+            Source->MakeLinkTo(Target);
+            continue;
+        }
         if (OutAdded)
         {
             if (bNewStart) { OutAdded->Add(A); }

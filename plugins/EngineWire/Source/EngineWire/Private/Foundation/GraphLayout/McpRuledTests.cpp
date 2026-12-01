@@ -830,6 +830,46 @@ bool FMcpRuledTest::RunTest(const FString& Parameters)
         TestEqual(TEXT("short 3-node trailing tail does not wrap onto a new row"), Out.Breaks.Num(), 0);
         TestEqual(TEXT("last trailing node stays level with the row"), Out.Pos.Last().Y, Out.Pos[1].Y, 1e-3);
     }
+    // Flexible RowBreak: a 6-node compact trailing Add/Set tail within the 40% finish-row allowance stays
+    // on the same row instead of being rigidly wrapped by a 5-node count cap.
+    {
+        FProblem SixNodeTail;
+        for (int32 i = 0; i < 14; ++i)
+        {
+            SixNodeTail.Shapes.Add(i == 0 ? Event(200.0f) : Exec(320.0f, 64.0f));
+        }
+        for (int32 i = 0; i < 6; ++i)
+        {
+            SixNodeTail.Shapes.Add(Exec(180.0f, 64.0f));
+        }
+        for (int32 i = 0; i + 1 < SixNodeTail.Shapes.Num(); ++i)
+        {
+            SixNodeTail.Links.Add({i, 0, i + 1, 0, true});
+        }
+        SixNodeTail.Free.Init(true, SixNodeTail.Shapes.Num());
+        SixNodeTail.Pos.Init(FVector2D::ZeroVector, SixNodeTail.Shapes.Num());
+        const FSolution Out = McpRuled::Solve(SixNodeTail, Params);
+        TestEqual(TEXT("6-node compact finishing tail stays on the same row"), Out.Breaks.Num(), 0);
+        TestEqual(TEXT("last node of 6-node tail stays level with row"), Out.Pos.Last().Y, Out.Pos[1].Y, 1e-3);
+    }
+    // Unobstructed nearby forward data wire (~850px, 0 node crossings) stays direct (0 reroute knots)
+    // even when bRouteLongDataEdges is enabled.
+    {
+        FProblem ClearData;
+        FShape Src = Pure(0);
+        FShape Dst = Exec(200.0f, 120.0f, 1, 1);
+        ClearData.Shapes = {Src, Dst};
+        ClearData.Links = {{0, 0, 1, 0, false}};
+        ClearData.Free = {false, false};
+        // Mark 1 free? Use fixed Src at (0, 220) and fixed Dst at (900, 0) with bWasAutoRouted=true so RouteLongDataEdges evaluates it.
+        ClearData.Links[0].bWasAutoRouted = true;
+        ClearData.Pos = {FVector2D(0.0, 220.0), FVector2D(900.0, 0.0)};
+        McpRuled::FParams RouteDataParams = Params;
+        RouteDataParams.bRouteLongDataEdges = true;
+        const FSolution RoutedOut = McpRuled::Solve(ClearData, RouteDataParams);
+        TestEqual(TEXT("unobstructed ~850px forward data wire stays direct with 0 reroute knots"),
+            RoutedOut.Breaks.Num(), 0);
+    }
     return true;
 }
 #endif

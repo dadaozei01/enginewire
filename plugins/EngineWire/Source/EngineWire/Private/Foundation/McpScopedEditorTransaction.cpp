@@ -220,6 +220,16 @@ FString FMcpScopedEditorTransaction::GetRefusalDetail() const
 	return OpenDetail;
 }
 
+void FMcpScopedEditorTransaction::Cancel()
+{
+	if (Transaction.IsValid())
+	{
+		Transaction->Cancel();
+		Transaction.Reset();
+		OpenState = EMcpTransactionState::RefusedNotUndoable;
+	}
+}
+
 void FMcpScopedEditorTransaction::DescribeInto(const TSharedPtr<FJsonObject>& Result) const
 {
 	if (!Result.IsValid())

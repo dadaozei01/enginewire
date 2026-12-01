@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "EdGraph/EdGraphPin.h"
 
 class FJsonObject;
 class UEdGraph;
@@ -65,12 +66,55 @@ void MarkAutoLayoutKnot(UK2Node_Knot* Knot);
 int32 CollapseAutoExecKnots(UEdGraph* Graph, const TSet<UEdGraphNode*>* ScopeNodes = nullptr,
                             TArray<FGuid>* OutRemovedGuids = nullptr);
 
-/** Collapses EngineWire-owned non-exec (data) auto-knots (never manual knots). */
+/** Collapses EngineWire-owned non-exec (data) auto-knots (never manual knots), invalidating whole connected auto-knot chains. */
 int32 CollapseAutoDataKnots(UEdGraph* Graph, const TSet<UEdGraphNode*>* ScopeNodes = nullptr,
-                            TArray<FGuid>* OutRemovedGuids = nullptr);
+                            TArray<FGuid>* OutRemovedGuids = nullptr,
+                            TArray<TPair<UEdGraphPin*, UEdGraphPin*>>* OutAffectedEdges = nullptr);
 
 /** Sorted multiset of folded non-knot pin connections for exact topology invariance checks. */
 TArray<FString> BuildSemanticTopologyFingerprint(const UEdGraph* Graph);
+
+struct FTopologyDiff
+{
+    FString FirstMissing;
+    FString FirstUnexpected;
+    int32 MissingCount = 0;
+    int32 UnexpectedCount = 0;
+
+    bool IsMatched() const { return MissingCount == 0 && UnexpectedCount == 0; }
+};
+
+/** Computes exact sorted-multiset differences between Before and After topology fingerprints. */
+FTopologyDiff DiffTopologyFingerprints(const TArray<FString>& Before, const TArray<FString>& After);
+
+/** Self-contained in-memory snapshot for atomic rollback of graph layout mutations (nodes, knots, links, comments, dirty flag). */
+struct FGraphLayoutSnapshot
+{
+    struct FNodeState
+    {
+        UEdGraphNode* Node = nullptr;
+        int32 PosX = 0;
+        int32 PosY = 0;
+        bool bIsComment = false;
+        int32 CommentWidth = 0;
+        int32 CommentHeight = 0;
+    };
+
+    struct FPinState
+    {
+        UEdGraphPin* Pin = nullptr;
+        FEdGraphPinType PinType;
+    };
+
+    TArray<FNodeState> Nodes;
+    TArray<FPinState> Pins;
+    TArray<TPair<UEdGraphPin*, UEdGraphPin*>> Links;
+    bool bPackageWasDirty = false;
+    bool bCaptured = false;
+
+    static FGraphLayoutSnapshot Capture(UEdGraph* Graph);
+    bool Restore(UEdGraph* Graph) const;
+};
 
 /** Connected components of pure nodes that have no directed data path to any active exec/entry/result node. */
 TArray<TArray<UEdGraphNode*>> FindUnusedPureGroups(const UEdGraph* Graph,
