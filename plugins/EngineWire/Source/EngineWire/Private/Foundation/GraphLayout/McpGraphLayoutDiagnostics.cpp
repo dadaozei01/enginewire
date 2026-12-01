@@ -9,6 +9,7 @@
 #include "EdGraphNode_Comment.h"
 #include "EdGraphSchema_K2.h"
 #include "Foundation/GraphLayout/McpRuled.h"
+#include "K2Node_BreakStruct.h"
 #include "K2Node_CallFunction.h"
 #include "K2Node_Event.h"
 #include "K2Node_FunctionEntry.h"
@@ -16,6 +17,7 @@
 #include "K2Node_Knot.h"
 #include "K2Node_Self.h"
 #include "K2Node_VariableGet.h"
+#include "Kismet/KismetMathLibrary.h"
 
 namespace McpGraphLayoutDiag
 {
@@ -88,11 +90,61 @@ FString CanonicalSourceId(const UEdGraphNode* Node)
             return TEXT("local-get:") + Ref;
         }
     }
+    if (const UK2Node_BreakStruct* BreakStruct = Cast<UK2Node_BreakStruct>(Node))
+    {
+        if (BreakStruct->GetClass() == UK2Node_BreakStruct::StaticClass() && !HasVisibleExecPin(BreakStruct))
+        {
+            const UEdGraphPin* SingleInput = nullptr;
+            int32 InputCount = 0;
+            for (const UEdGraphPin* Pin : BreakStruct->Pins)
+            {
+                if (Pin && Pin->Direction == EGPD_Input && IsShownPin(*BreakStruct, Pin))
+                {
+                    SingleInput = Pin;
+                    ++InputCount;
+                }
+            }
+            if (InputCount == 1 && SingleInput && SingleInput->LinkedTo.Num() == 1 && SingleInput->LinkedTo[0])
+            {
+                const FString StructPath = BreakStruct->StructType ? BreakStruct->StructType->GetPathName() : TEXT("struct");
+                const FString InputId = CanonicalSourceId(SingleInput->LinkedTo[0]->GetOwningNode()) + TEXT(".") +
+                                        SingleInput->LinkedTo[0]->PinName.ToString();
+                return TEXT("break-struct:") + StructPath + TEXT("(") + InputId + TEXT(")");
+            }
+        }
+    }
     if (const UK2Node_CallFunction* Call = Cast<UK2Node_CallFunction>(Node))
     {
         const UFunction* Function = Call->GetClass() == UK2Node_CallFunction::StaticClass() && Call->IsNodePure()
             ? Call->GetTargetFunction()
             : nullptr;
+        if (Function && !Call->IsLatentFunction() &&
+            Function->GetOuter() == UKismetMathLibrary::StaticClass() &&
+            Function->HasAllFunctionFlags(FUNC_Native | FUNC_Static | FUNC_BlueprintPure) &&
+            !Function->HasAnyFunctionFlags(FUNC_Event | FUNC_BlueprintEvent | FUNC_Net) &&
+            Function->GetName().StartsWith(TEXT("Break")))
+        {
+            const UEdGraphPin* SingleInput = nullptr;
+            int32 InputCount = 0;
+            for (const UEdGraphPin* Pin : Call->Pins)
+            {
+                if (!Pin || Pin->Direction != EGPD_Input || Pin->PinName == UEdGraphSchema_K2::PN_Self)
+                {
+                    continue;
+                }
+                if (IsShownPin(*Call, Pin) || Pin->LinkedTo.Num() > 0)
+                {
+                    SingleInput = Pin;
+                    ++InputCount;
+                }
+            }
+            if (InputCount == 1 && SingleInput && SingleInput->LinkedTo.Num() == 1 && SingleInput->LinkedTo[0])
+            {
+                const FString InputId = CanonicalSourceId(SingleInput->LinkedTo[0]->GetOwningNode()) + TEXT(".") +
+                                        SingleInput->LinkedTo[0]->PinName.ToString();
+                return TEXT("break-call:") + Function->GetPathName() + TEXT("(") + InputId + TEXT(")");
+            }
+        }
         if (Function && !Call->IsLatentFunction() &&
             Function->HasAllFunctionFlags(FUNC_Native | FUNC_Const) &&
             !Function->HasAnyFunctionFlags(FUNC_Static | FUNC_Event | FUNC_BlueprintEvent | FUNC_Net))
@@ -493,6 +545,23 @@ TArray<FString> BuildSemanticTopologyFingerprint(const UEdGraph* Graph)
         {
             continue;
         }
+        const auto AddFingerprintRow = [&Rows](const FString& Row, const FString& Target)
+        {
+            // Canonicalized pure helper nodes (const-get, break-struct, break-call) already encode their
+            // exact input inside their canonical ID; deduplicating their incoming helper wires keeps the
+            // fingerprint invariant when localized copies are materialized.
+            const bool bCanonicalHelperTarget = Target.StartsWith(TEXT("const-get:")) ||
+                                                Target.StartsWith(TEXT("break-struct:")) ||
+                                                Target.StartsWith(TEXT("break-call:"));
+            if (bCanonicalHelperTarget)
+            {
+                Rows.AddUnique(Row);
+            }
+            else
+            {
+                Rows.Add(Row);
+            }
+        };
         if (Entry)
         {
             if (const UK2Node_VariableGet* Getter = Cast<UK2Node_VariableGet>(Node))
@@ -510,7 +579,7 @@ TArray<FString> BuildSemanticTopologyFingerprint(const UEdGraph* Graph)
                         const FString EntryId = CanonicalSourceId(Entry);
                         for (const FString& Target : Targets)
                         {
-                            Rows.Add(EntryId + TEXT(".") + OutPin->PinName.ToString() + TEXT("->") + Target);
+                            AddFingerprintRow(EntryId + TEXT(".") + OutPin->PinName.ToString() + TEXT("->") + Target, Target);
                         }
                     }
                     continue;
@@ -532,7 +601,7 @@ TArray<FString> BuildSemanticTopologyFingerprint(const UEdGraph* Graph)
             }
             for (const FString& Target : Targets)
             {
-                Rows.Add(FromId + TEXT(".") + Pin->PinName.ToString() + TEXT("->") + Target);
+                AddFingerprintRow(FromId + TEXT(".") + Pin->PinName.ToString() + TEXT("->") + Target, Target);
             }
         }
     }

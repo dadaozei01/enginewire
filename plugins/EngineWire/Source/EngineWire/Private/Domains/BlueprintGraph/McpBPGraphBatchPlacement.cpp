@@ -652,15 +652,14 @@ void LayoutAutoPlacedNodes(UBlueprint* Blueprint, const FBatchState& State,
         {
             continue;
         }
-        if (HasUntouchedExternalExecPredecessor(ToNode, SeededExistingExec))
-        {
-            ++ProtectedMergeBoundaryCount;
-            continue;
-        }
         UEdGraphNode_Comment* ToComment = OwnerCommentOf(ToNode);
         UEdGraphNode_Comment* FromComment = OwnerCommentOf(FromNode);
         if (ToComment && ToComment != FromComment)
         {
+            if (HasUntouchedExternalExecPredecessor(ToNode, SeededExistingExec))
+            {
+                ++ProtectedMergeBoundaryCount;
+            }
             ++ProtectedCommentBoundaryCount;
             continue;
         }

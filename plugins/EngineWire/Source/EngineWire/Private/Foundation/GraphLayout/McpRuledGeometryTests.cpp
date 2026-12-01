@@ -1,4 +1,5 @@
 #include "Foundation/GraphLayout/McpRuled.h"
+#include "Foundation/GraphLayout/McpGraphLayoutDiagnostics.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 #include "Misc/AutomationTest.h"
@@ -535,6 +536,188 @@ bool FMcpRuledLocalizationTest::RunTest(const FString& Parameters)
         TestEqual(TEXT("static math function (Multiply_DoubleDouble) is never duplicated"), MulCopies, 0);
         FKismetEditorUtilities::CompileBlueprint(Blueprint, EBlueprintCompileOptions::SkipGarbageCollection | EBlueprintCompileOptions::SkipSave);
         TestTrue(TEXT("Blueprint with localized const pure getter compiles"), Blueprint->Status != BS_Error);
+    }
+    // Shared BreakVector fed by a read-only member getter is localized as a pair near distant readers
+    // (sharing one cloned BreakVector for both X and Y in the same cluster) and preserves the semantic topology fingerprint.
+    {
+        UBlueprint* BreakBP = FKismetEditorUtilities::CreateBlueprint(
+            AActor::StaticClass(), GetTransientPackage(), TEXT("BP_McpRuledBreakVectorTest"),
+            BPTYPE_Normal, UBlueprint::StaticClass(), UBlueprintGeneratedClass::StaticClass());
+        TestNotNull(TEXT("BreakVector test Blueprint created"), BreakBP);
+        if (!BreakBP) { return false; }
+
+        FEdGraphPinType VecType;
+        VecType.PinCategory = UEdGraphSchema_K2::PC_Struct;
+        VecType.PinSubCategoryObject = TBaseStructure<FVector>::Get();
+        FBlueprintEditorUtils::AddMemberVariable(BreakBP, TEXT("BoxExtent"), VecType);
+        FEdGraphPinType RealType;
+        RealType.PinCategory = UEdGraphSchema_K2::PC_Real;
+        RealType.PinSubCategory = UEdGraphSchema_K2::PC_Double;
+        FBlueprintEditorUtils::AddMemberVariable(BreakBP, TEXT("SinkX"), RealType);
+        FBlueprintEditorUtils::AddMemberVariable(BreakBP, TEXT("SinkY"), RealType);
+        FBlueprintEditorUtils::AddMemberVariable(BreakBP, TEXT("SinkDouble"), RealType);
+
+        UEdGraph* FuncGraph = FBlueprintEditorUtils::CreateNewGraph(
+            BreakBP, TEXT("TestBreakVectorLocalization"), UEdGraph::StaticClass(), UEdGraphSchema_K2::StaticClass());
+        FBlueprintEditorUtils::AddFunctionGraph<UFunction>(BreakBP, FuncGraph, true, static_cast<UFunction*>(nullptr));
+        UK2Node_FunctionEntry* Entry = nullptr;
+        for (UEdGraphNode* Node : FuncGraph->Nodes)
+        {
+            if (UK2Node_FunctionEntry* Found = Cast<UK2Node_FunctionEntry>(Node)) { Entry = Found; break; }
+        }
+        TestNotNull(TEXT("BreakVector function entry exists"), Entry);
+        if (!Entry) { return false; }
+
+        UK2Node_VariableGet* GetExtent = NewObject<UK2Node_VariableGet>(FuncGraph);
+        GetExtent->CreateNewGuid();
+        GetExtent->VariableReference.SetSelfMember(TEXT("BoxExtent"));
+        FuncGraph->AddNode(GetExtent, false, false);
+        GetExtent->AllocateDefaultPins();
+
+        UK2Node_CallFunction* BreakVec = NewObject<UK2Node_CallFunction>(FuncGraph);
+        BreakVec->CreateNewGuid();
+        BreakVec->SetFromFunction(UKismetMathLibrary::StaticClass()->FindFunctionByName(TEXT("BreakVector")));
+        FuncGraph->AddNode(BreakVec, false, false);
+        BreakVec->AllocateDefaultPins();
+        GetExtent->FindPin(TEXT("BoxExtent"), EGPD_Output)->MakeLinkTo(BreakVec->FindPin(TEXT("InVec"), EGPD_Input));
+
+        const auto MakeSetDouble = [&](const FName VarName) -> UK2Node_VariableSet*
+        {
+            UK2Node_VariableSet* Node = NewObject<UK2Node_VariableSet>(FuncGraph);
+            Node->CreateNewGuid();
+            Node->VariableReference.SetSelfMember(VarName);
+            FuncGraph->AddNode(Node, false, false);
+            Node->AllocateDefaultPins();
+            return Node;
+        };
+        UK2Node_VariableSet* NearX = MakeSetDouble(TEXT("SinkX"));
+        UK2Node_VariableSet* FarX = MakeSetDouble(TEXT("SinkX"));
+        UK2Node_VariableSet* FarY = MakeSetDouble(TEXT("SinkY"));
+
+        TArray<UEdGraphNode*> Nodes = {Entry, NearX, GetExtent, BreakVec};
+        Entry->FindPin(UEdGraphSchema_K2::PN_Then)->MakeLinkTo(NearX->FindPin(UEdGraphSchema_K2::PN_Execute));
+        UEdGraphPin* Tail = MakeExecDelayChain(FuncGraph, NearX->FindPin(UEdGraphSchema_K2::PN_Then), 4, Nodes);
+        Tail->MakeLinkTo(FarX->FindPin(UEdGraphSchema_K2::PN_Execute));
+        FarX->FindPin(UEdGraphSchema_K2::PN_Then)->MakeLinkTo(FarY->FindPin(UEdGraphSchema_K2::PN_Execute));
+        Nodes.Add(FarX);
+        Nodes.Add(FarY);
+
+        BreakVec->FindPin(TEXT("X"), EGPD_Output)->MakeLinkTo(NearX->FindPin(TEXT("SinkX"), EGPD_Input));
+        BreakVec->FindPin(TEXT("X"), EGPD_Output)->MakeLinkTo(FarX->FindPin(TEXT("SinkX"), EGPD_Input));
+        BreakVec->FindPin(TEXT("Y"), EGPD_Output)->MakeLinkTo(FarY->FindPin(TEXT("SinkY"), EGPD_Input));
+
+        const TArray<FString> BeforeFingerprint = McpGraphLayoutDiag::BuildSemanticTopologyFingerprint(FuncGraph);
+        McpRuled::FParams Params;
+        Params.bLocalizeSharedGetters = true;
+        const FVector2D Origin = FVector2D::ZeroVector;
+        FString Failure;
+        TArray<UEdGraphNode*> Added;
+        McpRuled::LayoutNodes(FuncGraph, Nodes, &Origin, &Added, nullptr, Params, &Failure);
+        TestTrue(*FString::Printf(TEXT("BreakVector localization layout succeeds: %s"), *Failure), Failure.IsEmpty());
+
+        int32 BreakCopies = 0;
+        int32 ExtentGetCopies = 0;
+        for (UEdGraphNode* Node : Added)
+        {
+            if (const UK2Node_CallFunction* Call = Cast<UK2Node_CallFunction>(Node))
+            {
+                if (Call->GetTargetFunction() && Call->GetTargetFunction()->GetFName() == TEXT("BreakVector"))
+                {
+                    ++BreakCopies;
+                }
+            }
+            else if (const UK2Node_VariableGet* Get = Cast<UK2Node_VariableGet>(Node))
+            {
+                if (Get->GetVarName() == TEXT("BoxExtent"))
+                {
+                    ++ExtentGetCopies;
+                }
+            }
+        }
+        TestEqual(TEXT("distant X and Y readers share one cloned BreakVector"), BreakCopies, 1);
+        TestEqual(TEXT("cloned BreakVector gets one cloned BoxExtent getter"), ExtentGetCopies, 1);
+        const TArray<FString> AfterFingerprint = McpGraphLayoutDiag::BuildSemanticTopologyFingerprint(FuncGraph);
+        TestEqual(TEXT("semantic topology fingerprint stays identical after BreakVector localization"),
+            AfterFingerprint, BeforeFingerprint);
+        FKismetEditorUtilities::CompileBlueprint(BreakBP, EBlueprintCompileOptions::SkipGarbageCollection | EBlueprintCompileOptions::SkipSave);
+        TestTrue(TEXT("Blueprint with localized BreakVector compiles"), BreakBP->Status != BS_Error);
+    }
+    // Shared getter wired to an untouched fixed reader on the left and a free reader on the right:
+    // localizing the shared getter must not leave the fixed left reader wired backward from the right.
+    {
+        UBlueprint* FixedReaderBP = FKismetEditorUtilities::CreateBlueprint(
+            AActor::StaticClass(), GetTransientPackage(), TEXT("BP_McpRuledFixedReaderGetterTest"),
+            BPTYPE_Normal, UBlueprint::StaticClass(), UBlueprintGeneratedClass::StaticClass());
+        TestNotNull(TEXT("FixedReader test Blueprint created"), FixedReaderBP);
+        if (!FixedReaderBP) { return false; }
+
+        FEdGraphPinType BoolType;
+        BoolType.PinCategory = UEdGraphSchema_K2::PC_Boolean;
+        FBlueprintEditorUtils::AddMemberVariable(FixedReaderBP, TEXT("UseFixedFormation"), BoolType);
+        FBlueprintEditorUtils::AddMemberVariable(FixedReaderBP, TEXT("SinkA"), BoolType);
+        FBlueprintEditorUtils::AddMemberVariable(FixedReaderBP, TEXT("SinkB"), BoolType);
+
+        UEdGraph* FuncGraph = FBlueprintEditorUtils::CreateNewGraph(
+            FixedReaderBP, TEXT("TestFixedReaderGetter"), UEdGraph::StaticClass(), UEdGraphSchema_K2::StaticClass());
+        FBlueprintEditorUtils::AddFunctionGraph<UFunction>(FixedReaderBP, FuncGraph, true, static_cast<UFunction*>(nullptr));
+        UK2Node_FunctionEntry* Entry = nullptr;
+        for (UEdGraphNode* Node : FuncGraph->Nodes)
+        {
+            if (UK2Node_FunctionEntry* Found = Cast<UK2Node_FunctionEntry>(Node)) { Entry = Found; break; }
+        }
+        if (!Entry) { return false; }
+        Entry->NodePosX = 0;
+        Entry->NodePosY = 0;
+
+        UK2Node_VariableSet* FixedLeft = NewObject<UK2Node_VariableSet>(FuncGraph);
+        FixedLeft->CreateNewGuid();
+        FixedLeft->VariableReference.SetSelfMember(TEXT("SinkA"));
+        FuncGraph->AddNode(FixedLeft, false, false);
+        FixedLeft->AllocateDefaultPins();
+        FixedLeft->NodePosX = 240;
+        FixedLeft->NodePosY = 0;
+
+        UK2Node_VariableSet* FixedMid = NewObject<UK2Node_VariableSet>(FuncGraph);
+        FixedMid->CreateNewGuid();
+        FixedMid->VariableReference.SetSelfMember(TEXT("SinkA"));
+        FuncGraph->AddNode(FixedMid, false, false);
+        FixedMid->AllocateDefaultPins();
+        FixedMid->NodePosX = 900;
+        FixedMid->NodePosY = 0;
+
+        UK2Node_VariableSet* FreeRight = NewObject<UK2Node_VariableSet>(FuncGraph);
+        FreeRight->CreateNewGuid();
+        FreeRight->VariableReference.SetSelfMember(TEXT("SinkB"));
+        FuncGraph->AddNode(FreeRight, false, false);
+        FreeRight->AllocateDefaultPins();
+        FreeRight->NodePosX = 1280;
+        FreeRight->NodePosY = 0;
+
+        UK2Node_VariableGet* SharedFlag = NewObject<UK2Node_VariableGet>(FuncGraph);
+        SharedFlag->CreateNewGuid();
+        SharedFlag->VariableReference.SetSelfMember(TEXT("UseFixedFormation"));
+        FuncGraph->AddNode(SharedFlag, false, false);
+        SharedFlag->AllocateDefaultPins();
+        // Getter sits near FreeRight on the right, simulating a backward wire into FixedLeft.
+        SharedFlag->NodePosX = 1040;
+        SharedFlag->NodePosY = 120;
+
+        Entry->FindPin(UEdGraphSchema_K2::PN_Then)->MakeLinkTo(FixedLeft->FindPin(UEdGraphSchema_K2::PN_Execute));
+        FixedLeft->FindPin(UEdGraphSchema_K2::PN_Then)->MakeLinkTo(FixedMid->FindPin(UEdGraphSchema_K2::PN_Execute));
+        FixedMid->FindPin(UEdGraphSchema_K2::PN_Then)->MakeLinkTo(FreeRight->FindPin(UEdGraphSchema_K2::PN_Execute));
+        SharedFlag->FindPin(TEXT("UseFixedFormation"), EGPD_Output)->MakeLinkTo(FixedLeft->FindPin(TEXT("SinkA"), EGPD_Input));
+        SharedFlag->FindPin(TEXT("UseFixedFormation"), EGPD_Output)->MakeLinkTo(FreeRight->FindPin(TEXT("SinkB"), EGPD_Input));
+
+        McpRuled::FParams Params;
+        Params.bLocalizeSharedGetters = true;
+        Params.bAllowMovingExisting = false;
+        FString Failure;
+        TArray<UEdGraphNode*> Added;
+        McpRuled::LayoutNodes(FuncGraph, {FreeRight}, nullptr, &Added, nullptr, Params, &Failure);
+        TestTrue(*FString::Printf(TEXT("Fixed-reader backward getter layout succeeds: %s"), *Failure), Failure.IsEmpty());
+        UEdGraphPin* LeftIn = FixedLeft->FindPin(TEXT("SinkA"), EGPD_Input);
+        TestTrue(TEXT("FixedLeft receives a non-backward getter copy on its left"),
+            LeftIn && LeftIn->LinkedTo.Num() == 1 && LeftIn->LinkedTo[0]->GetOwningNode()->NodePosX < FixedLeft->NodePosX);
     }
 
     return true;

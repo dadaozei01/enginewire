@@ -8,6 +8,7 @@
 #include "EdGraphNode_Comment.h"
 #include "EdGraphSchema_K2.h"
 #include "K2Node.h"
+#include "K2Node_BreakStruct.h"
 #include "K2Node_CallFunction.h"
 #include "K2Node_CustomEvent.h"
 #include "K2Node_Event.h"
@@ -17,6 +18,7 @@
 #include "K2Node_Variable.h"
 #include "K2Node_VariableGet.h"
 #include "K2Node_VariableSet.h"
+#include "Kismet/KismetMathLibrary.h"
 #include "NodeFactory.h"
 #include "SGraphNode.h"
 #include "SGraphPin.h"
@@ -1217,6 +1219,7 @@ float LayoutNodes(UEdGraph* Graph, const TArray<UEdGraphNode*>& Free, const FVec
         ECopyKind Kind = ECopyKind::DuplicateNode;
         int32 Source = INDEX_NONE;
         FName ParamName = NAME_None;
+        FName TargetInputPinName = UEdGraphSchema_K2::PN_Self;
         int32 ToPin = INDEX_NONE;
         FShape Shape;
     };
@@ -1230,6 +1233,7 @@ float LayoutNodes(UEdGraph* Graph, const TArray<UEdGraphNode*>& Free, const FVec
         ECopyKind TargetKind = ECopyKind::DuplicateNode;
         int32 TargetSource = INDEX_NONE;
         FName TargetParamName = NAME_None;
+        FName TargetInputPinName = UEdGraphSchema_K2::PN_Self;
         int32 TargetCopy = INDEX_NONE;
         int32 TargetWireLink = INDEX_NONE;
         FVector2D Reader = FVector2D::ZeroVector;
@@ -1289,22 +1293,74 @@ float LayoutNodes(UEdGraph* Graph, const TArray<UEdGraphNode*>& Free, const FVec
             }
             return true;
         };
+        const auto TryBuildCopyTargetPlan = [&](const int32 OwnerIdx, UEdGraphPin* InputPin, FCopyTargetPlan& OutTargetPlan) -> bool
+        {
+            if (!InputPin || InputPin->LinkedTo.Num() != 1 || InputPin->ParentPin || InputPin->SubPins.Num() > 0)
+            {
+                return false;
+            }
+            const int32 TargetToPin = Pins[OwnerIdx].DataIn.IndexOfByKey(InputPin);
+            if (TargetToPin == INDEX_NONE)
+            {
+                return false;
+            }
+            UEdGraphPin* TargetOutPin = InputPin->LinkedTo[0];
+            const int32* TargetIdx = TargetOutPin ? Index.Find(TargetOutPin->GetOwningNode()) : nullptr;
+            if (!TargetIdx || *TargetIdx >= OriginalNodes)
+            {
+                return false;
+            }
+            bool bTargetLocal = false;
+            if (IsSimplePureGetterNode(*TargetIdx, bTargetLocal))
+            {
+                OutTargetPlan.bValid = true;
+                OutTargetPlan.Kind = ECopyKind::DuplicateNode;
+                OutTargetPlan.Source = *TargetIdx;
+                OutTargetPlan.TargetInputPinName = InputPin->PinName;
+                OutTargetPlan.ToPin = TargetToPin;
+                OutTargetPlan.Shape = Problem.Shapes[*TargetIdx];
+                return true;
+            }
+            if (TopGraph == Graph && Nodes[*TargetIdx]->GetClass() == UK2Node_FunctionEntry::StaticClass() &&
+                !TargetOutPin->ParentPin && TargetOutPin->SubPins.Num() == 0 &&
+                !TargetOutPin->PinType.bIsReference && !MutatedLocals.Contains(TargetOutPin->PinName))
+            {
+                FShape ParamShape;
+                if (!MeasureLocalParamShape(Graph, Context, TargetOutPin->PinName, TargetOutPin->PinType, ParamShape))
+                {
+                    return false;
+                }
+                OutTargetPlan.bValid = true;
+                OutTargetPlan.Kind = ECopyKind::FunctionParam;
+                OutTargetPlan.Source = *TargetIdx;
+                OutTargetPlan.ParamName = TargetOutPin->PinName;
+                OutTargetPlan.TargetInputPinName = InputPin->PinName;
+                OutTargetPlan.ToPin = TargetToPin;
+                OutTargetPlan.Shape = MoveTemp(ParamShape);
+                return true;
+            }
+            return false;
+        };
         const auto PlanReaders = [&](const ECopyKind Kind, const int32 Source, const int32 SourcePin,
                                      const FName ParamName, const TArray<int32>& Readers, const int32 Keep,
-                                     const FShape& CopyShape, const FCopyTargetPlan& TargetPlan)
+                                     const FShape& CopyShape, const FCopyTargetPlan& TargetPlan,
+                                     const bool bAllowFixedReaders)
         {
+            const bool bMatchPin = (Kind == ECopyKind::FunctionParam);
             for (const int32 Link : Readers)
             {
                 const int32 ToNode = Problem.Links[Link].To;
-                if (Link == Keep || !Problem.Free[ToNode]) { continue; }
+                if (Link == Keep || (!Problem.Free[ToNode] && !bAllowFixedReaders)) { continue; }
                 const FVector2D Reader = Solution.Pos[ToNode];
                 const FVector2D Span = Reader - Solution.Pos[Source];
-                if (Span.Size() < Params.MaxSharedGetSpan && FMath::Abs(Span.Y) < Params.RowGap * 2.5f) { continue; }
+                const bool bBackward = Span.X < -32.0;
+                const bool bDistant = Span.Size() >= Params.MaxSharedGetSpan || FMath::Abs(Span.Y) >= Params.RowGap * 2.5f;
+                if (!bDistant && !bBackward) { continue; }
                 int32 Group = INDEX_NONE;
                 for (int32 Candidate = 0; Candidate < GetterCopies.Num(); ++Candidate)
                 {
                     const FGetterCopy& Copy = GetterCopies[Candidate];
-                    if (Copy.Kind == Kind && Copy.Source == Source && Copy.SourcePin == SourcePin &&
+                    if (Copy.Kind == Kind && Copy.Source == Source && (!bMatchPin || Copy.SourcePin == SourcePin) &&
                         FMath::Abs(Copy.Reader.X - Reader.X) <= Params.DataGap * 6.0f &&
                         FMath::Abs(Copy.Reader.Y - Reader.Y) <= Params.InputGap * 12.0f)
                     { Group = Candidate; break; }
@@ -1332,6 +1388,7 @@ float LayoutNodes(UEdGraph* Graph, const TArray<UEdGraphNode*>& Free, const FVec
                         Copy.TargetKind = TargetPlan.Kind;
                         Copy.TargetSource = TargetPlan.Source;
                         Copy.TargetParamName = TargetPlan.ParamName;
+                        Copy.TargetInputPinName = TargetPlan.TargetInputPinName;
                         Copy.TargetCopy = Nodes.Num();
                         UEdGraphNode* TargetSourceNode = Nodes[TargetPlan.Source];
                         Nodes.Add(TargetSourceNode);
@@ -1347,7 +1404,10 @@ float LayoutNodes(UEdGraph* Graph, const TArray<UEdGraphNode*>& Free, const FVec
                 GetterCopies[Group].Links.Add(Link);
                 // Re-index Problem.Links after potential reallocation above.
                 Problem.Links[Link].From = GetterCopies[Group].Copy;
-                Problem.Links[Link].FromPin = 0;
+                if (Kind == ECopyKind::FunctionParam)
+                {
+                    Problem.Links[Link].FromPin = 0;
+                }
             }
         };
 
@@ -1384,7 +1444,7 @@ float LayoutNodes(UEdGraph* Graph, const TArray<UEdGraphNode*>& Free, const FVec
                     if (bHasByRefReader || !bAnyDistant || Readers.Num() == 0) { continue; }
                     FShape ParamShape;
                     if (!MeasureLocalParamShape(Graph, Context, ParamPin->PinName, ParamPin->PinType, ParamShape)) { continue; }
-                    PlanReaders(ECopyKind::FunctionParam, Source, PinAt, ParamPin->PinName, Readers, INDEX_NONE, ParamShape, NoTarget);
+                    PlanReaders(ECopyKind::FunctionParam, Source, PinAt, ParamPin->PinName, Readers, INDEX_NONE, ParamShape, NoTarget, false);
                 }
                 continue;
             }
@@ -1395,69 +1455,75 @@ float LayoutNodes(UEdGraph* Graph, const TArray<UEdGraphNode*>& Free, const FVec
             {
                 // Standalone pure member/local getter or Self node.
             }
+            else if (const UK2Node_BreakStruct* BreakStruct = Cast<UK2Node_BreakStruct>(SourceNode))
+            {
+                // Pure struct-break node whose single input comes from a copyable pure getter / read-only function param.
+                if (BreakStruct->GetClass() != UK2Node_BreakStruct::StaticClass() ||
+                    Pins[Source].ExecIn || Pins[Source].ExecOut.Num() > 0 ||
+                    Pins[Source].DataIn.Num() != 1 || Pins[Source].DataOut.Num() < 1)
+                {
+                    continue;
+                }
+                if (!TryBuildCopyTargetPlan(Source, Pins[Source].DataIn[0], TargetPlan))
+                {
+                    continue;
+                }
+            }
             else if (const UK2Node_CallFunction* Call = Cast<UK2Node_CallFunction>(SourceNode))
             {
-                // Lightweight zero-argument native const BlueprintPure member getter (e.g. Spline -> GetSplineLength).
                 if (Call->GetClass() != UK2Node_CallFunction::StaticClass() || !Call->IsNodePure() ||
-                    Pins[Source].ExecIn || Pins[Source].ExecOut.Num() > 0 ||
-                    Pins[Source].DataOut.Num() != 1 || Pins[Source].DataOut[0]->ParentPin || Pins[Source].DataOut[0]->SubPins.Num() > 0)
+                    Pins[Source].ExecIn || Pins[Source].ExecOut.Num() > 0)
                 {
                     continue;
                 }
                 const UFunction* Function = Call->GetTargetFunction();
                 if (!Function || Call->IsLatentFunction() ||
-                    !Function->HasAllFunctionFlags(FUNC_Native | FUNC_Const) ||
-                    Function->HasAnyFunctionFlags(FUNC_Static | FUNC_Event | FUNC_BlueprintEvent | FUNC_Net))
+                    Function->HasAnyFunctionFlags(FUNC_Event | FUNC_BlueprintEvent | FUNC_Net))
                 {
                     continue;
                 }
-                UEdGraphPin* SelfPin = nullptr;
-                bool bHasExtraInput = false;
-                for (UEdGraphPin* Input : Call->Pins)
+                const bool bIsKismetMathBreak =
+                    Function->GetOuter() == UKismetMathLibrary::StaticClass() &&
+                    Function->HasAllFunctionFlags(FUNC_Native | FUNC_Static | FUNC_BlueprintPure) &&
+                    Function->GetName().StartsWith(TEXT("Break")) &&
+                    Pins[Source].DataIn.Num() == 1 && Pins[Source].DataOut.Num() >= 1;
+                if (bIsKismetMathBreak)
                 {
-                    if (Input->Direction != EGPD_Input) { continue; }
-                    if (Input->PinName == UEdGraphSchema_K2::PN_Self) { SelfPin = Input; continue; }
-                    if (IsShown(*Call, Input) || Input->LinkedTo.Num() > 0) { bHasExtraInput = true; break; }
-                }
-                if (bHasExtraInput) { continue; }
-                if (SelfPin && SelfPin->LinkedTo.Num() > 0)
-                {
-                    if (SelfPin->LinkedTo.Num() != 1) { continue; }
-                    const int32 TargetToPin = Pins[Source].DataIn.IndexOfByKey(SelfPin);
-                    if (TargetToPin == INDEX_NONE) { continue; }
-                    UEdGraphPin* TargetOutPin = SelfPin->LinkedTo[0];
-                    const int32* TargetIdx = TargetOutPin ? Index.Find(TargetOutPin->GetOwningNode()) : nullptr;
-                    if (!TargetIdx || *TargetIdx >= OriginalNodes) { continue; }
-                    bool bTargetLocal = false;
-                    if (IsSimplePureGetterNode(*TargetIdx, bTargetLocal))
-                    {
-                        TargetPlan.bValid = true;
-                        TargetPlan.Kind = ECopyKind::DuplicateNode;
-                        TargetPlan.Source = *TargetIdx;
-                        TargetPlan.ToPin = TargetToPin;
-                        TargetPlan.Shape = Problem.Shapes[*TargetIdx];
-                    }
-                    else if (TopGraph == Graph && Nodes[*TargetIdx]->GetClass() == UK2Node_FunctionEntry::StaticClass() &&
-                             !TargetOutPin->ParentPin && TargetOutPin->SubPins.Num() == 0 &&
-                             !TargetOutPin->PinType.bIsReference && !MutatedLocals.Contains(TargetOutPin->PinName))
-                    {
-                        FShape ParamShape;
-                        if (!MeasureLocalParamShape(Graph, Context, TargetOutPin->PinName, TargetOutPin->PinType, ParamShape)) { continue; }
-                        TargetPlan.bValid = true;
-                        TargetPlan.Kind = ECopyKind::FunctionParam;
-                        TargetPlan.Source = *TargetIdx;
-                        TargetPlan.ParamName = TargetOutPin->PinName;
-                        TargetPlan.ToPin = TargetToPin;
-                        TargetPlan.Shape = MoveTemp(ParamShape);
-                    }
-                    else
+                    // Pure KismetMathLibrary Break* (e.g. BreakVector, BreakRotator, BreakTransform) fed by a copyable pure source.
+                    if (!TryBuildCopyTargetPlan(Source, Pins[Source].DataIn[0], TargetPlan))
                     {
                         continue;
                     }
                 }
-                else if (SelfPin && SelfPin->DefaultObject != nullptr)
+                else
                 {
-                    continue;
+                    // Lightweight zero-argument native const BlueprintPure member getter (e.g. Spline -> GetSplineLength).
+                    if (Pins[Source].DataOut.Num() != 1 || Pins[Source].DataOut[0]->ParentPin || Pins[Source].DataOut[0]->SubPins.Num() > 0 ||
+                        !Function->HasAllFunctionFlags(FUNC_Native | FUNC_Const) ||
+                        Function->HasAnyFunctionFlags(FUNC_Static))
+                    {
+                        continue;
+                    }
+                    UEdGraphPin* SelfPin = nullptr;
+                    bool bHasExtraInput = false;
+                    for (UEdGraphPin* Input : Call->Pins)
+                    {
+                        if (Input->Direction != EGPD_Input) { continue; }
+                        if (Input->PinName == UEdGraphSchema_K2::PN_Self) { SelfPin = Input; continue; }
+                        if (IsShown(*Call, Input) || Input->LinkedTo.Num() > 0) { bHasExtraInput = true; break; }
+                    }
+                    if (bHasExtraInput) { continue; }
+                    if (SelfPin && SelfPin->LinkedTo.Num() > 0)
+                    {
+                        if (!TryBuildCopyTargetPlan(Source, SelfPin, TargetPlan))
+                        {
+                            continue;
+                        }
+                    }
+                    else if (SelfPin && SelfPin->DefaultObject != nullptr)
+                    {
+                        continue;
+                    }
                 }
             }
             else
@@ -1467,20 +1533,43 @@ float LayoutNodes(UEdGraph* Graph, const TArray<UEdGraphNode*>& Free, const FVec
 
             TArray<int32> Readers;
             int32 Keep = INDEX_NONE;
+            int32 KeepForward = INDEX_NONE;
+            int32 KeepFixed = INDEX_NONE;
             double Nearest = TNumericLimits<double>::Max();
+            double NearestForward = TNumericLimits<double>::Max();
+            double NearestFixed = TNumericLimits<double>::Max();
             bool bHasByRefReader = false;
+            bool bAnyFreeReaderOrSource = Problem.Free[Source];
             for (int32 Link = 0; Link < Problem.Links.Num(); ++Link)
             {
                 const FLink& Wire = Problem.Links[Link];
                 if (Wire.bExec || Wire.From != Source) { continue; }
                 if (bCheckByRefReaders && Wires[Link].Value && Wires[Link].Value->PinType.bIsReference) { bHasByRefReader = true; break; }
                 Readers.Add(Link);
-                const double Distance = (Solution.Pos[Wire.To] - Solution.Pos[Source]).SizeSquared();
+                bAnyFreeReaderOrSource |= Problem.Free[Wire.To];
+                const FVector2D Span = Solution.Pos[Wire.To] - Solution.Pos[Source];
+                const double Distance = Span.SizeSquared();
                 if (Distance < Nearest) { Nearest = Distance; Keep = Link; }
+                if (Span.X >= -32.0 && Distance < NearestForward) { NearestForward = Distance; KeepForward = Link; }
+                if (!Problem.Free[Wire.To] && Span.X >= -32.0 && Distance < NearestFixed) { NearestFixed = Distance; KeepFixed = Link; }
             }
-            if (bHasByRefReader || Readers.Num() < 2) { continue; }
+            if (bHasByRefReader || Readers.Num() < 2 || !bAnyFreeReaderOrSource) { continue; }
+            // Prefer keeping a forward edge (never pinning a backward wire as Keep when a forward reader exists),
+            // and when the source itself is fixed with a nearby forward fixed reader, preserve that fixed edge.
+            if (KeepForward != INDEX_NONE)
+            {
+                Keep = KeepForward;
+            }
+            if (!Problem.Free[Source] && KeepFixed != INDEX_NONE)
+            {
+                const FVector2D FixedSpan = Solution.Pos[Problem.Links[KeepFixed].To] - Solution.Pos[Source];
+                if (FixedSpan.Size() < Params.MaxSharedGetSpan)
+                {
+                    Keep = KeepFixed;
+                }
+            }
             const FShape SourceShape = Problem.Shapes[Source];
-            PlanReaders(ECopyKind::DuplicateNode, Source, 0, NAME_None, Readers, Keep, SourceShape, TargetPlan);
+            PlanReaders(ECopyKind::DuplicateNode, Source, 0, NAME_None, Readers, Keep, SourceShape, TargetPlan, /*bAllowFixedReaders=*/true);
         }
         if (GetterCopies.Num() > 0) { Solution = Solve(Problem, Params); }
     }
@@ -1618,12 +1707,12 @@ float LayoutNodes(UEdGraph* Graph, const TArray<UEdGraphNode*>& Free, const FVec
             Pins[Plan.TargetCopy] = FPins();
             CollectPins(*TargetCopy, Pins[Plan.TargetCopy]);
             UEdGraphPin* TargetOut = Pins[Plan.TargetCopy].DataOut.Num() == 1 ? Pins[Plan.TargetCopy].DataOut[0] : nullptr;
-            UEdGraphPin* CopySelf = Copy->FindPin(UEdGraphSchema_K2::PN_Self, EGPD_Input);
-            check(TargetOut && CopySelf);
-            TargetOut->MakeLinkTo(CopySelf);
+            UEdGraphPin* CopyInput = Copy->FindPin(Plan.TargetInputPinName, EGPD_Input);
+            check(TargetOut && CopyInput);
+            TargetOut->MakeLinkTo(CopyInput);
             if (Plan.TargetWireLink != INDEX_NONE)
             {
-                Wires[Plan.TargetWireLink] = TPair<UEdGraphPin*, UEdGraphPin*>(TargetOut, CopySelf);
+                Wires[Plan.TargetWireLink] = TPair<UEdGraphPin*, UEdGraphPin*>(TargetOut, CopyInput);
             }
             if (OutAdded) { OutAdded->Add(TargetCopy); }
         }

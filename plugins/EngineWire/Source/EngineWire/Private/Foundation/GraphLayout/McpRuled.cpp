@@ -781,11 +781,33 @@ private:
         return Need;
     }
 
-    // How far Part at At must move down to clear unpushable blockers: own-region boxes, unowned obstacles,
-    // and other regions whose top lies at or above PushLine.
+    // How far Part at At must move down to clear unpushable blockers: already-settled own-region nodes,
+    // own-region nodes at/above PushLine or inside locked obstacles, unowned obstacles, and other regions
+    // whose top lies at or above PushLine. Fixed own-region nodes strictly below PushLine are left for
+    // PushRoomDown so secondary branches sit cleanly below their primary branch instead of dropping past
+    // the entire lower graph.
     float NeedDownFixed(const FPart& Part, const FVector2D& At, int32 InRegion, float PushLine) const
     {
-        float Need = NeedDownOwnRegion(Part, At, InRegion);
+        float Need = 0.0f;
+        const TSet<int32> InPart(Part.Nodes);
+        for (int32 Index = 0; Index < Part.Nodes.Num(); ++Index)
+        {
+            const FBox2D Box = BoxAt(Part.Nodes[Index], At + Part.At[Index]);
+            const FBox2D Grown(Box.Min - FVector2D(K.NodePad), Box.Max + FVector2D(K.NodePad));
+            for (int32 Node = 0; Node < Count; ++Node)
+            {
+                if (!IsPlaced(Node) || InPart.Contains(Node) || Region[Node] != InRegion)
+                {
+                    continue;
+                }
+                const FBox2D OtherBox = BoxAt(Node, Pos[Node]);
+                const bool bUnpushableOwn = IsFree(Node) || OtherBox.Min.Y <= PushLine || IsInsideLockedObstacle(Node);
+                if (bUnpushableOwn && Cross(Grown, OtherBox))
+                {
+                    Need = FMath::Max(Need, static_cast<float>(OtherBox.Max.Y + K.RowGap - Box.Min.Y));
+                }
+            }
+        }
         FBox2D Extent(ForceInit);
         for (int32 Index = 0; Index < Part.Nodes.Num(); ++Index)
         {
@@ -2468,7 +2490,14 @@ private:
             const FVector2D FromPt(Pos[Each.From].X + FromShape.Width, Pos[Each.From].Y + FromShape.DataOut[Each.FromPin]);
             const FVector2D ToPt(Pos[Each.To].X, Pos[Each.To].Y + ToShape.DataIn[Each.ToPin]);
             const double Length = (ToPt - FromPt).Size();
-            if (Length <= 600.0)
+            const bool bBackward = FromPt.X - ToPt.X > 64.0;
+            const bool bCrossesNode = SegmentCrossesPlacedNode(FromPt, ToPt, Each.From, Each.To);
+            const bool bLongSpan = Length > 600.0 && (bCrossesNode || FMath::Abs(ToPt.Y - FromPt.Y) > 64.0 || Length > 900.0);
+            if (!bBackward && !bCrossesNode && !bLongSpan)
+            {
+                continue;
+            }
+            if (Length <= 180.0 && !bBackward)
             {
                 continue;
             }
@@ -2562,6 +2591,7 @@ private:
                             const FVector2D CandA(BusX, Cand.FromPt.Y);
                             const FVector2D CandB(BusX, Cand.ToPt.Y);
                             if (PointsClearOfEachOther(CandA, CandB) && IsKnotPointFree(CandA) && IsKnotPointFree(CandB) &&
+                                !SegmentCrossesPlacedNode(Cand.FromPt, CandA, Each.From, Each.To) &&
                                 !SegmentCrossesPlacedNode(CandA, CandB, Each.From, Each.To) &&
                                 !SegmentCrossesPlacedNode(CandB, Cand.ToPt, Each.From, Each.To))
                             {
@@ -2572,6 +2602,34 @@ private:
                                 KnotBoxes.Emplace(BoxB, BoxB + FVector2D(32.0, 24.0));
                                 bPlaced = true;
                                 break;
+                            }
+                        }
+                    }
+                    if (!bPlaced && SegmentCrossesPlacedNode(Cand.FromPt, Cand.ToPt, Each.From, Each.To))
+                    {
+                        // Intervening nodes block the straight horizontal leg: route through a clear horizontal corridor above or below.
+                        const double ExitX = Cand.FromPt.X + 36.0 + (BusLaneIndex % 4) * 28.0;
+                        const double EnterX = Cand.ToPt.X - 36.0;
+                        if (EnterX - ExitX >= 48.0)
+                        {
+                            const double MidY = (Cand.FromPt.Y + Cand.ToPt.Y) * 0.5;
+                            for (int32 TryY = 1; TryY <= 20 && !bPlaced; ++TryY)
+                            {
+                                const double DeltaY = (TryY % 2 == 1 ? 1.0 : -1.0) * ((TryY + 1) / 2) * 56.0;
+                                const FVector2D CandA(ExitX, MidY + DeltaY);
+                                const FVector2D CandB(EnterX, MidY + DeltaY);
+                                if (PointsClearOfEachOther(CandA, CandB) && IsKnotPointFree(CandA) && IsKnotPointFree(CandB) &&
+                                    !SegmentCrossesPlacedNode(Cand.FromPt, CandA, Each.From, Each.To) &&
+                                    !SegmentCrossesPlacedNode(CandA, CandB, Each.From, Each.To) &&
+                                    !SegmentCrossesPlacedNode(CandB, Cand.ToPt, Each.From, Each.To))
+                                {
+                                    Breaks.Add({Cand.Link, CandA, CandB});
+                                    const FVector2D BoxA(FMath::RoundToInt(CandA.X - 16.0), FMath::RoundToInt(CandA.Y - 12.0));
+                                    const FVector2D BoxB(FMath::RoundToInt(CandB.X - 16.0), FMath::RoundToInt(CandB.Y - 12.0));
+                                    KnotBoxes.Emplace(BoxA, BoxA + FVector2D(32.0, 24.0));
+                                    KnotBoxes.Emplace(BoxB, BoxB + FVector2D(32.0, 24.0));
+                                    bPlaced = true;
+                                }
                             }
                         }
                     }

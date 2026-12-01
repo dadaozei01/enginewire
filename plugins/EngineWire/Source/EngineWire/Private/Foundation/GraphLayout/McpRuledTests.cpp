@@ -706,6 +706,84 @@ bool FMcpRuledTest::RunTest(const FString& Parameters)
             Out.Pos[4].X >= Out.Pos[3].X + CastDiamond.Shapes[3].Width + Params.ExecGap - 1.0 &&
             FMath::IsNearlyEqual(Out.Pos[4].Y, Out.Pos[3].Y, 1e-3));
     }
+    // Secondary branch (bSide) with a fixed lower own-region block below the primary branch:
+    // the secondary branch must sit right below the primary branch and push the fixed lower block down,
+    // rather than dropping 1,000+ units below the entire lower block.
+    {
+        FProblem SidePush;
+        // 0: Fixed Event (0, 0)
+        // 1: Free Branch (2 exec outs: 0=True -> 2, 1=False -> 3)
+        // 2: Free FixedPick (primary branch)
+        // 3: Free RandomPick (secondary branch)
+        // 4: Fixed LowerBlock (same region via Event's second exec pin, sitting at (300, 320), tall 800px)
+        FShape EventTwoOut = Event(160.0f);
+        EventTwoOut.ExecOut.Add(64.0f);
+        FShape TallLower = Exec(260.0f, 800.0f, 0, 1);
+        SidePush.Shapes = {
+            EventTwoOut,
+            Exec(180.0f, 96.0f, 0, 2),
+            Exec(220.0f, 96.0f, 0, 1),
+            Exec(220.0f, 96.0f, 0, 1),
+            TallLower
+        };
+        SidePush.Links = {
+            {0, 0, 1, 0, true},
+            {0, 1, 4, 0, true},
+            {1, 0, 2, 0, true},
+            {1, 1, 3, 0, true}
+        };
+        SidePush.Free = {false, true, true, true, false};
+        SidePush.Pos = {
+            FVector2D(0.0, 0.0),
+            FVector2D::ZeroVector,
+            FVector2D::ZeroVector,
+            FVector2D::ZeroVector,
+            FVector2D(520.0, 220.0)
+        };
+        const FSolution Out = McpRuled::Solve(SidePush, Params);
+        TestTrue(TEXT("secondary branch stays right below primary branch instead of dropping below tall lower block"),
+            Out.Pos[3].Y > Out.Pos[2].Y && Out.Pos[3].Y < 500.0);
+        TestTrue(TEXT("fixed lower own-region block shifted down clear of secondary branch"),
+            Out.Pos[4].Y >= Out.Pos[3].Y + SidePush.Shapes[3].Height + Params.LaneGap - 1.0);
+    }
+    // Long forward data wire blocked horizontally by an intermediate node gets corridor-routed when bRouteLongDataEdges is enabled.
+    {
+        FProblem BlockedData;
+        // 0: Fixed source pure node at (0, 0)
+        // 1: Fixed blocking node at (400, -40) directly on the line from 0 to 2
+        // 2: Free consumer pure node at (900, 0)
+        FShape Src = Pure(0);
+        FShape Blocker = Exec(240.0f, 160.0f, 0, 1);
+        FShape Dst = Pure(1);
+        BlockedData.Shapes = {Src, Blocker, Dst};
+        BlockedData.Links = {
+            {0, 0, 2, 0, false}
+        };
+        BlockedData.Free = {false, false, false};
+        // Mark 0 free? Keep 0 and 1 fixed, 2 fixed? RouteLongDataEdges requires at least one end free; mark 2 free?
+        // Actually place 0 and 2 fixed except 0 free? Better: keep 0,1,2 placed via a fixed exec chain with 2 free on a fixed exec reader!
+        // Simplest: 0=FixedPure(0,0), 1=FixedBlocker(400,-40), 2=FixedExecReader(900,0) with 0 fixed and 2 fixed? No, mark 0 free? If 0 is free, PlaceValue moves 0 beside 2!
+        // Instead: 0=FreeSourceExec(0,0) -> 1=FreeBlockerExec(400,0) -> 2=FreeDestExec(800,0) and data wire 0 -> 2 (crosses 1!).
+        BlockedData.Shapes = {
+            Exec(200.0f, 120.0f, 0, 1),
+            Exec(220.0f, 140.0f, 0, 1),
+            Exec(200.0f, 120.0f, 1, 1)
+        };
+        BlockedData.Shapes[0].DataOut = {80.0f};
+        BlockedData.Shapes[2].DataIn = {80.0f};
+        BlockedData.Links = {
+            {0, 0, 1, 0, true},
+            {1, 0, 2, 0, true},
+            {0, 0, 2, 0, false}
+        };
+        BlockedData.Free = {true, true, true};
+        BlockedData.Pos.Init(FVector2D::ZeroVector, 3);
+        McpRuled::FParams RouteDataParams = Params;
+        RouteDataParams.bRouteLongDataEdges = true;
+        const FSolution RoutedOut = McpRuled::Solve(BlockedData, RouteDataParams);
+        TestTrue(TEXT("node-crossing forward data wire gets corridor reroute breaks"),
+            RoutedOut.Breaks.Num() >= 1);
+    }
     return true;
 }
 #endif

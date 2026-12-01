@@ -145,6 +145,7 @@ bool ArrangeNodes(FActionContext& Context)
     const bool bPreview = GetJsonBoolField(Context.Payload, TEXT("preview"), false) ||
                           GetJsonBoolField(Context.Payload, TEXT("dryRun"), false);
     const bool bRouteBackEdges = GetJsonBoolField(Context.Payload, TEXT("routeBackEdges"), true);
+    const bool bRouteLongDataEdges = GetJsonBoolField(Context.Payload, TEXT("routeLongDataEdges"), false);
     const bool bLocalizeSharedGetters = GetJsonBoolField(Context.Payload, TEXT("localizeSharedGetters"), true);
 
     TArray<UObject*> Nodes;
@@ -347,6 +348,7 @@ bool ArrangeNodes(FActionContext& Context)
             Params.bAllowMovingExisting = bFullGraphScope;
             Params.bLocalizeSharedGetters = bLocalizeSharedGetters;
             Params.bRouteBackwardExecs = bRouteBackEdges;
+            Params.bRouteLongDataEdges = bRouteLongDataEdges;
             Params.bProtectExistingComments = !bFullGraphScope;
             Params.bPreviewOnly = true;
             McpRuled::LayoutNodes(Context.TargetGraph, Listed, nullptr, nullptr, nullptr, Params, &Failure, &PreviewPositions);
@@ -439,6 +441,7 @@ bool ArrangeNodes(FActionContext& Context)
             Params.bAllowMovingExisting = bFullGraphScope;
             Params.bLocalizeSharedGetters = bLocalizeSharedGetters;
             Params.bRouteBackwardExecs = bRouteBackEdges;
+            Params.bRouteLongDataEdges = bRouteLongDataEdges;
             Params.bProtectExistingComments = !bFullGraphScope;
             Params.bCollapseAutoExecKnots = true;
             FString Failure;
