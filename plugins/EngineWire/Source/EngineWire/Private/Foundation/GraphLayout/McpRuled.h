@@ -86,6 +86,9 @@ struct FParams
     float RegionGap = 128.0f;
     /** A row is broken before the node that would make it wider than this. */
     float MaxRowWidth = 6000.0f;
+    /** Do not wrap a short trailing tail onto a new row if the remaining primary exec chain fits within this
+     *  extra width (capped at 30% of MaxRowWidth so narrow explicit row limits still break cleanly). */
+    float RowBreakTailGrace = 1800.0f;
     /** Route backward exec loops / leftward cross-event exec merges through outer corridor auto-knots. */
     bool bRouteBackwardExecs = true;
     /** Defer pure nodes shared by multiple exec consumers to a centroid/left-bus pass instead of first-come claiming. */

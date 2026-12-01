@@ -766,7 +766,7 @@ bool FMcpRuledTest::RunTest(const FString& Parameters)
         // Instead: 0=FreeSourceExec(0,0) -> 1=FreeBlockerExec(400,0) -> 2=FreeDestExec(800,0) and data wire 0 -> 2 (crosses 1!).
         BlockedData.Shapes = {
             Exec(200.0f, 120.0f, 0, 1),
-            Exec(220.0f, 140.0f, 0, 1),
+            Exec(500.0f, 140.0f, 0, 1),
             Exec(200.0f, 120.0f, 1, 1)
         };
         BlockedData.Shapes[0].DataOut = {80.0f};
@@ -781,8 +781,54 @@ bool FMcpRuledTest::RunTest(const FString& Parameters)
         McpRuled::FParams RouteDataParams = Params;
         RouteDataParams.bRouteLongDataEdges = true;
         const FSolution RoutedOut = McpRuled::Solve(BlockedData, RouteDataParams);
-        TestTrue(TEXT("node-crossing forward data wire gets corridor reroute breaks"),
+        TestTrue(TEXT("long node-crossing forward data wire (>600) gets corridor reroute breaks"),
             RoutedOut.Breaks.Num() >= 1);
+    }
+    // Short forward data wire (<=600) crossing a nearby node must stay direct without reroute knots.
+    {
+        FProblem ShortCross;
+        ShortCross.Shapes = {
+            Exec(200.0f, 120.0f, 0, 1),
+            Exec(180.0f, 140.0f, 0, 1),
+            Exec(200.0f, 120.0f, 1, 1)
+        };
+        ShortCross.Shapes[0].DataOut = {80.0f};
+        ShortCross.Shapes[2].DataIn = {80.0f};
+        ShortCross.Links = {
+            {0, 0, 1, 0, true},
+            {1, 0, 2, 0, true},
+            {0, 0, 2, 0, false}
+        };
+        ShortCross.Free = {true, true, true};
+        ShortCross.Pos.Init(FVector2D::ZeroVector, 3);
+        McpRuled::FParams RouteDataParams = Params;
+        RouteDataParams.bRouteLongDataEdges = true;
+        const FSolution RoutedOut = McpRuled::Solve(ShortCross, RouteDataParams);
+        TestEqual(TEXT("short forward data wire (<=600) stays direct without reroute knots"),
+            RoutedOut.Breaks.Num(), 0);
+    }
+    // RowBreakTailGrace: a row that crosses MaxRowWidth with only a short 3-node tail (within 30% / 1800 grace)
+    // must stay straight on the same row instead of wrapping a 3-node orphan back to X=0.
+    {
+        FProblem ShortTail;
+        // 15 nodes of width 320 + gap 96 = 416 each -> 14 nodes = ~5824, plus 3 trailing Add nodes (width 180 + gap 96 = 276 each = 828 total).
+        for (int32 i = 0; i < 14; ++i)
+        {
+            ShortTail.Shapes.Add(i == 0 ? Event(200.0f) : Exec(320.0f, 64.0f));
+        }
+        for (int32 i = 0; i < 3; ++i)
+        {
+            ShortTail.Shapes.Add(Exec(180.0f, 64.0f));
+        }
+        for (int32 i = 0; i + 1 < ShortTail.Shapes.Num(); ++i)
+        {
+            ShortTail.Links.Add({i, 0, i + 1, 0, true});
+        }
+        ShortTail.Free.Init(true, ShortTail.Shapes.Num());
+        ShortTail.Pos.Init(FVector2D::ZeroVector, ShortTail.Shapes.Num());
+        const FSolution Out = McpRuled::Solve(ShortTail, Params);
+        TestEqual(TEXT("short 3-node trailing tail does not wrap onto a new row"), Out.Breaks.Num(), 0);
+        TestEqual(TEXT("last trailing node stays level with the row"), Out.Pos.Last().Y, Out.Pos[1].Y, 1e-3);
     }
     return true;
 }

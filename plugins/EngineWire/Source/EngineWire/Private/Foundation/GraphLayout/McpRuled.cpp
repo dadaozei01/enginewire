@@ -1569,10 +1569,55 @@ private:
         TArray<FBox2D> Local;
         int32 Node = Start.Node;
         int32 InLink = Start.Link;
+        // Avoid wrapping a short orphan tail (e.g. 1-4 trailing Add/Set nodes at the end of a row) all the way
+        // back to X=0 when the remaining primary exec chain fits within the proportional tail-grace allowance.
+        const auto ShouldBreakRow = [&](const int32 BreakCandidate, const float CandidateRight) -> bool
+        {
+            if (Row.Num() == 0 || CandidateRight <= K.MaxRowWidth)
+            {
+                return false;
+            }
+            const float EffectiveGrace = FMath::Min(K.RowBreakTailGrace, K.MaxRowWidth * 0.30f);
+            if (EffectiveGrace <= 0.0f)
+            {
+                return true;
+            }
+            float TailWidth = 0.0f;
+            int32 TailCount = 0;
+            int32 Cur = BreakCandidate;
+            TSet<int32> Seen;
+            while (Cur != INDEX_NONE && !Seen.Contains(Cur))
+            {
+                Seen.Add(Cur);
+                if (Done[Cur] || !IsFree(Cur) || !IsExecShape(P.Shapes[Cur]))
+                {
+                    break;
+                }
+                ++TailCount;
+                TailWidth += K.ExecGap + P.Shapes[Cur].Width;
+                if (TailCount > 5 || TailWidth > EffectiveGrace)
+                {
+                    return true;
+                }
+                int32 NextExec = INDEX_NONE;
+                int32 BestPin = TNumericLimits<int32>::Max();
+                for (const int32 OutLink : Out[Cur])
+                {
+                    const FLink& Wire = P.Links[OutLink];
+                    if (Wire.bExec && Wire.FromPin < BestPin)
+                    {
+                        BestPin = Wire.FromPin;
+                        NextExec = Wire.To;
+                    }
+                }
+                Cur = NextExec;
+            }
+            return CandidateRight - K.MaxRowWidth > EffectiveGrace;
+        };
         while (Node != INDEX_NONE)
         {
             const FShape& Shape = P.Shapes[Node];
-            if (Row.Num() > 0 && PrevRight + K.ExecGap + Shape.Width > K.MaxRowWidth)
+            if (ShouldBreakRow(Node, PrevRight + K.ExecGap + Shape.Width))
             {
                 Break = FStart{Node, InLink, true};
                 break;
@@ -1637,7 +1682,7 @@ private:
                     X = FMath::Max(X, -static_cast<float>(Data.At[DataIndex].X));
                 }
             }
-            if (Row.Num() > 0 && X + Shape.Width > K.MaxRowWidth)
+            if (ShouldBreakRow(Node, X + Shape.Width))
             {
                 Done[Node] = false;
                 for (int32 Value : Data.Nodes)
@@ -2491,13 +2536,14 @@ private:
             const FVector2D ToPt(Pos[Each.To].X, Pos[Each.To].Y + ToShape.DataIn[Each.ToPin]);
             const double Length = (ToPt - FromPt).Size();
             const bool bBackward = FromPt.X - ToPt.X > 64.0;
-            const bool bCrossesNode = SegmentCrossesPlacedNode(FromPt, ToPt, Each.From, Each.To);
-            const bool bLongSpan = Length > 600.0 && (bCrossesNode || FMath::Abs(ToPt.Y - FromPt.Y) > 64.0 || Length > 900.0);
-            if (!bBackward && !bCrossesNode && !bLongSpan)
+            // Never detour short forward data wires through reroute knots — a direct Bezier curve is far cleaner.
+            if (!bBackward && Length <= 600.0)
             {
                 continue;
             }
-            if (Length <= 180.0 && !bBackward)
+            const bool bCrossesNode = SegmentCrossesPlacedNode(FromPt, ToPt, Each.From, Each.To);
+            const bool bLongSpan = Length > 600.0 && (bCrossesNode || FMath::Abs(ToPt.Y - FromPt.Y) > 64.0 || Length > 900.0);
+            if (!bBackward && !bLongSpan)
             {
                 continue;
             }
