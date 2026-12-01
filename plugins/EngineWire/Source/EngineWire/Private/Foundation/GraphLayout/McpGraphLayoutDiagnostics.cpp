@@ -66,6 +66,28 @@ bool IsDelegatePin(const UEdGraphPin* Pin)
                    Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_MCDelegate);
 }
 
+const UEdGraphPin* FoldUpstreamThroughKnots(const UEdGraphPin* Pin)
+{
+    TSet<const UEdGraphPin*> Seen;
+    const UEdGraphPin* Current = Pin;
+    while (Current && !Seen.Contains(Current))
+    {
+        Seen.Add(Current);
+        const UK2Node_Knot* Knot = Cast<UK2Node_Knot>(Current->GetOwningNode());
+        if (!Knot)
+        {
+            return Current;
+        }
+        const UEdGraphPin* KnotIn = Knot->GetInputPin();
+        if (!KnotIn || KnotIn->LinkedTo.Num() != 1 || !KnotIn->LinkedTo[0])
+        {
+            return Current;
+        }
+        Current = KnotIn->LinkedTo[0];
+    }
+    return Current;
+}
+
 FString CanonicalSourceId(const UEdGraphNode* Node)
 {
     if (!Node)
@@ -107,9 +129,10 @@ FString CanonicalSourceId(const UEdGraphNode* Node)
             }
             if (InputCount == 1 && SingleInput && SingleInput->LinkedTo.Num() == 1 && SingleInput->LinkedTo[0])
             {
+                const UEdGraphPin* Upstream = FoldUpstreamThroughKnots(SingleInput->LinkedTo[0]);
                 const FString StructPath = BreakStruct->StructType ? BreakStruct->StructType->GetPathName() : TEXT("struct");
-                const FString InputId = CanonicalSourceId(SingleInput->LinkedTo[0]->GetOwningNode()) + TEXT(".") +
-                                        SingleInput->LinkedTo[0]->PinName.ToString();
+                const FString InputId = CanonicalSourceId(Upstream->GetOwningNode()) + TEXT(".") +
+                                        Upstream->PinName.ToString();
                 return TEXT("break-struct:") + StructPath + TEXT("(") + InputId + TEXT(")");
             }
         }
@@ -143,14 +166,15 @@ FString CanonicalSourceId(const UEdGraphNode* Node)
                 }
                 if (InputCount == 1 && SingleInput && SingleInput->LinkedTo.Num() == 1 && SingleInput->LinkedTo[0])
                 {
-                    const FString InputId = CanonicalSourceId(SingleInput->LinkedTo[0]->GetOwningNode()) + TEXT(".") +
-                                            SingleInput->LinkedTo[0]->PinName.ToString();
+                    const UEdGraphPin* Upstream = FoldUpstreamThroughKnots(SingleInput->LinkedTo[0]);
+                    const FString InputId = CanonicalSourceId(Upstream->GetOwningNode()) + TEXT(".") +
+                                            Upstream->PinName.ToString();
                     return TEXT("break-call:") + Function->GetPathName() + TEXT("(") + InputId + TEXT(")");
                 }
             }
             else
             {
-                // Whitelisted deterministic pure math/conversion node: 1 output, <=1 linked input (rest literals),
+                // Whitelisted deterministic pure math/conversion node: 1 output, exactly 1 linked input (rest literals),
                 // no by-ref pins and no RandomStream inputs.
                 int32 OutCount = 0;
                 int32 LinkedInputs = 0;
@@ -192,8 +216,9 @@ FString CanonicalSourceId(const UEdGraphNode* Node)
                         if (Pin->LinkedTo.Num() == 1 && Pin->LinkedTo[0])
                         {
                             ++LinkedInputs;
-                            const FString InputId = CanonicalSourceId(Pin->LinkedTo[0]->GetOwningNode()) + TEXT(".") +
-                                                    Pin->LinkedTo[0]->PinName.ToString();
+                            const UEdGraphPin* Upstream = FoldUpstreamThroughKnots(Pin->LinkedTo[0]);
+                            const FString InputId = CanonicalSourceId(Upstream->GetOwningNode()) + TEXT(".") +
+                                                    Upstream->PinName.ToString();
                             ArgTokens.Add(Pin->PinName.ToString() + TEXT("=") + InputId);
                         }
                         else
@@ -207,7 +232,7 @@ FString CanonicalSourceId(const UEdGraphNode* Node)
                         }
                     }
                 }
-                if (bSafeMath && OutCount == 1 && LinkedInputs <= 1)
+                if (bSafeMath && OutCount == 1 && LinkedInputs == 1)
                 {
                     return TEXT("pure-math:") + Function->GetPathName() + TEXT("(") + FString::Join(ArgTokens, TEXT(",")) + TEXT(")");
                 }
@@ -241,8 +266,9 @@ FString CanonicalSourceId(const UEdGraphNode* Node)
                 FString TargetId = TEXT("self");
                 if (SelfPin && SelfPin->LinkedTo.Num() == 1 && SelfPin->LinkedTo[0])
                 {
-                    TargetId = CanonicalSourceId(SelfPin->LinkedTo[0]->GetOwningNode()) + TEXT(".") +
-                               SelfPin->LinkedTo[0]->PinName.ToString();
+                    const UEdGraphPin* Upstream = FoldUpstreamThroughKnots(SelfPin->LinkedTo[0]);
+                    TargetId = CanonicalSourceId(Upstream->GetOwningNode()) + TEXT(".") +
+                               Upstream->PinName.ToString();
                 }
                 return TEXT("const-get:") + Function->GetPathName() + TEXT("(") + TargetId + TEXT(")");
             }

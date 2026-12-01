@@ -1582,11 +1582,11 @@ float LayoutNodes(UEdGraph* Graph, const TArray<UEdGraphNode*>& Free, const FVec
                             break;
                         }
                     }
-                    if (!bSafeMath || LinkedCount > 1)
+                    if (!bSafeMath || LinkedCount != 1)
                     {
                         continue;
                     }
-                    if (LinkedCount == 1 && !TryBuildCopyTargetPlan(Source, LinkedInput, TargetPlan))
+                    if (!TryBuildCopyTargetPlan(Source, LinkedInput, TargetPlan))
                     {
                         continue;
                     }

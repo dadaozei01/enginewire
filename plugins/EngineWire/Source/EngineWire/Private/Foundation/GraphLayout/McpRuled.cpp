@@ -1662,7 +1662,7 @@ private:
                     break;
                 }
                 TailWidth += K.ExecGap + P.Shapes[Cur].Width;
-                if (TailWidth > FinishGrace)
+                if ((PrevRight + TailWidth) > (K.MaxRowWidth + FinishGrace))
                 {
                     bTailExceedsFinishGrace = true;
                     break;

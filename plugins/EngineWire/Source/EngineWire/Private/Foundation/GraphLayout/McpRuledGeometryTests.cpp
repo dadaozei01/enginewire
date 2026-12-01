@@ -852,16 +852,25 @@ bool FMcpRuledLocalizationTest::RunTest(const FString& Parameters)
         SetNear->NodePosX = 280;
         SetNear->NodePosY = 0;
 
+        UK2Node_VariableSet* SetMid = NewObject<UK2Node_VariableSet>(MathGraph);
+        SetMid->CreateNewGuid();
+        SetMid->VariableReference.SetSelfMember(TEXT("OutA"));
+        MathGraph->AddNode(SetMid, false, false);
+        SetMid->AllocateDefaultPins();
+        SetMid->NodePosX = 1100;
+        SetMid->NodePosY = 0;
+
         UK2Node_VariableSet* SetFar = NewObject<UK2Node_VariableSet>(MathGraph);
         SetFar->CreateNewGuid();
         SetFar->VariableReference.SetSelfMember(TEXT("OutB"));
         MathGraph->AddNode(SetFar, false, false);
         SetFar->AllocateDefaultPins();
-        SetFar->NodePosX = 1600;
+        SetFar->NodePosX = 1500;
         SetFar->NodePosY = 0;
 
         Entry->FindPin(UEdGraphSchema_K2::PN_Then)->MakeLinkTo(SetNear->FindPin(UEdGraphSchema_K2::PN_Execute));
-        SetNear->FindPin(UEdGraphSchema_K2::PN_Then)->MakeLinkTo(SetFar->FindPin(UEdGraphSchema_K2::PN_Execute));
+        SetNear->FindPin(UEdGraphSchema_K2::PN_Then)->MakeLinkTo(SetMid->FindPin(UEdGraphSchema_K2::PN_Execute));
+        SetMid->FindPin(UEdGraphSchema_K2::PN_Then)->MakeLinkTo(SetFar->FindPin(UEdGraphSchema_K2::PN_Execute));
         WidthGet->FindPin(TEXT("GridWidth"), EGPD_Output)->MakeLinkTo(HalfWidth->FindPin(TEXT("A"), EGPD_Input));
         HalfWidth->GetReturnValuePin()->MakeLinkTo(SetNear->FindPin(TEXT("OutA"), EGPD_Input));
         HalfWidth->GetReturnValuePin()->MakeLinkTo(SetFar->FindPin(TEXT("OutB"), EGPD_Input));
