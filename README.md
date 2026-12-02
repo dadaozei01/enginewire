@@ -33,6 +33,7 @@ Windows 历史验证：[v0.7.0-ue58](https://github.com/dadaozei01/enginewire/re
 今后同一版本号同时提供 Win64 与 Mac 两个 ZIP。
 
 - [其他 Agent 如何连接并操作](docs/agent-guide.md)
+- [Antigravity 配置与常驻规则](docs/antigravity.md)
 - [Codex 配置与认证](docs/codex.md)
 - [Claude Code 配置与认证](docs/claude-code.md)
 - [Windows / Mac 编译方法](docs/build.md)
