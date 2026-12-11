@@ -74,6 +74,10 @@
             "type": "boolean",
             "description": "Route backward PC_Exec edges through outer corridor auto-knots (default true; never modifies data/wildcard pins)."
           },
+          "routeLongDataEdges": {
+            "type": "boolean",
+            "description": "Route node-crossing or backward data wires through orthogonal auto-knot tracks while keeping unobstructed forward wires direct (default false)."
+          },
           "localizeSharedGetters": {
             "type": "boolean",
             "description": "In ruled mode, duplicate zero-side-effect shared variable getters near distant readers (default true)."

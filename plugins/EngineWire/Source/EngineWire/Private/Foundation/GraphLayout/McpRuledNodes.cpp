@@ -1142,25 +1142,144 @@ float LayoutNodes(UEdGraph* Graph, const TArray<UEdGraphNode*>& Free, const FVec
     {
         return NoneBottom;
     }
-    const TArray<McpGraphLayoutDiag::FCommentGroup> CommentGroups =
+    TArray<McpGraphLayoutDiag::FCommentGroup> CommentGroups =
         McpGraphLayoutDiag::CollectCommentGroups(Graph, InitialNodeBoxes);
     if (Params.bProtectExistingComments)
     {
-        // Untouched comment boxes (0 free members) act as locked boundaries so batch/local layouts
-        // never intrude into or detach unrelated comment regions (EW-007).
+        // Determine which comment groups are "host" comments for newly added / displaced free nodes:
+        // a free node that is not already geometrically inside a different comment box and is directly
+        // wired (exec link or pure data input) to a fixed member of Group belongs to Group rather than
+        // being blocked by Group's outer bounds (fixes cases 04 & 05 while keeping EW-007 protection
+        // for truly unrelated comment boxes and cross-comment links).
+        TMap<UEdGraphNode*, UEdGraphNode_Comment*> InitialOwnerComment;
         for (const McpGraphLayoutDiag::FCommentGroup& Group : CommentGroups)
+        {
+            if (!Group.Comment)
+            {
+                continue;
+            }
+            for (UEdGraphNode* Member : Group.Members)
+            {
+                if (Member && !InitialOwnerComment.Contains(Member))
+                {
+                    InitialOwnerComment.Add(Member, Group.Comment);
+                }
+            }
+        }
+        auto HasVisibleExecPinForComment = [](const UEdGraphNode* Node) -> bool
+        {
+            if (!Node)
+            {
+                return false;
+            }
+            for (const UEdGraphPin* Pin : Node->Pins)
+            {
+                if (Pin && !Pin->bHidden && Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_Exec)
+                {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        // Untouched comment boxes (0 geometric or topological free members) act as locked boundaries
+        // so batch/local layouts never intrude into or detach unrelated comment regions (EW-007).
+        for (McpGraphLayoutDiag::FCommentGroup& Group : CommentGroups)
         {
             if (!Group.Comment || !Group.OriginalBounds.bIsValid)
             {
                 continue;
             }
+            TSet<UEdGraphNode*> MemberSet;
             bool bHasFreeMember = false;
             for (UEdGraphNode* Member : Group.Members)
             {
+                MemberSet.Add(Member);
                 if (FreeSet.Contains(Member))
                 {
                     bHasFreeMember = true;
-                    break;
+                }
+            }
+            TArray<UEdGraphNode*> InheritedFree;
+            for (UEdGraphNode* FreeNode : Free)
+            {
+                if (!FreeNode || MemberSet.Contains(FreeNode))
+                {
+                    continue;
+                }
+                UEdGraphNode_Comment* ExistingOwner = InitialOwnerComment.FindRef(FreeNode);
+                if (ExistingOwner && ExistingOwner != Group.Comment)
+                {
+                    continue;
+                }
+                const bool bFreeIsPure = !HasVisibleExecPinForComment(FreeNode);
+                bool bDirectlyWiredToGroup = false;
+                for (const UEdGraphPin* Pin : FreeNode->Pins)
+                {
+                    if (!Pin || Pin->bHidden)
+                    {
+                        continue;
+                    }
+                    const bool bIsExecPin = (Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_Exec);
+                    if (!bIsExecPin && !(bFreeIsPure && Pin->Direction == EGPD_Output))
+                    {
+                        continue;
+                    }
+                    for (const UEdGraphPin* Linked : Pin->LinkedTo)
+                    {
+                        UEdGraphNode* Other = Linked ? Linked->GetOwningNode() : nullptr;
+                        if (Other && !FreeSet.Contains(Other) && MemberSet.Contains(Other))
+                        {
+                            bDirectlyWiredToGroup = true;
+                            break;
+                        }
+                    }
+                    if (bDirectlyWiredToGroup)
+                    {
+                        break;
+                    }
+                }
+                if (bDirectlyWiredToGroup)
+                {
+                    InheritedFree.AddUnique(FreeNode);
+                }
+            }
+            if (InheritedFree.Num() > 0)
+            {
+                bHasFreeMember = true;
+                // Expand within FreeSet so chained new nodes (e.g., A -> newBranch -> newCall + newPureInputs)
+                // also inherit the host comment and expand it cleanly on SyncAndRefitComments.
+                TSet<UEdGraphNode*> InheritedSet(InheritedFree);
+                TArray<UEdGraphNode*> Open = InheritedFree;
+                while (Open.Num() > 0)
+                {
+                    UEdGraphNode* Cur = Open.Pop(EAllowShrinking::No);
+                    for (const UEdGraphPin* Pin : Cur->Pins)
+                    {
+                        if (!Pin || Pin->bHidden)
+                        {
+                            continue;
+                        }
+                        for (const UEdGraphPin* Linked : Pin->LinkedTo)
+                        {
+                            UEdGraphNode* Other = Linked ? Linked->GetOwningNode() : nullptr;
+                            if (!Other || !FreeSet.Contains(Other) || InheritedSet.Contains(Other) || MemberSet.Contains(Other))
+                            {
+                                continue;
+                            }
+                            UEdGraphNode_Comment* OtherOwner = InitialOwnerComment.FindRef(Other);
+                            if (OtherOwner && OtherOwner != Group.Comment)
+                            {
+                                continue;
+                            }
+                            InheritedSet.Add(Other);
+                            Open.Add(Other);
+                        }
+                    }
+                }
+                for (UEdGraphNode* Node : InheritedSet)
+                {
+                    Group.Members.AddUnique(Node);
                 }
             }
             if (!bHasFreeMember)
@@ -1974,7 +2093,7 @@ float LayoutNodes(UEdGraph* Graph, const TArray<UEdGraphNode*>& Free, const FVec
         }
         TArray<UEdGraphNode_Comment*> UpdatedComments;
         McpGraphLayoutDiag::SyncAndRefitComments(CommentGroups, OriginalPositions, FinalBoxes,
-                                                 /*bAllowShrinkOnFullReflow=*/false, &UpdatedComments);
+                                                 /*bAllowShrinkOnFullReflow=*/bAllNodesFree, &UpdatedComments);
         if (OutUpdatedComments)
         {
             for (UEdGraphNode_Comment* Comment : UpdatedComments)
