@@ -44,10 +44,16 @@ int32 SnapToGrid16(float Value)
   return FMath::RoundToInt(Value / 16.0f) * 16;
 }
 
-// Topological DAG auto-layout for auto-placed material expressions (case 07):
-// assigns columns by longest-path depth from Material Main outputs / FunctionOutputs (right-to-left)
-// so every wire flows strictly left-to-right (0 same-column foldbacks, 0 backward wires), then orders
-// each column by downstream consumer pin barycenter to keep branches (e.g. Emissive vs Opacity) cleanly separated.
+// McpRuled-style swimlane + right-to-left subtree auto-layout for material expressions (case 07):
+// 1. Groups exclusive producer trees by their Main Material output pin (ordered top-to-bottom like Main:
+//    BaseColor -> Metallic -> Roughness -> EmissiveColor -> Opacity -> Normal -> ...), giving each
+//    output branch its own clean horizontal swimlane with generous separation.
+// 2. Within each branch, places inputs right-to-left directly beside their consumer's exact input pin
+//    (Pin 0 spine stays horizontally straight; Pin 1+ subtrees stack compactly underneath with exact
+//    bounding-box heights so VectorParameter swatches never collide).
+// 3. Defers shared multi-consumer nodes (e.g. ParticleColor feeding both Emissive and Opacity) until
+//    their consumers are placed, then anchors them cleanly left of their leftmost consumer at the
+//    midpoint Y of their consumers' pins — eliminating long cross-branch diagonal wires.
 int32 LayoutAutoPlacedMaterialNodes(UMaterial* Material, UMaterialFunction* Function, const TSet<FString>& AutoPlacedIds)
 {
   if (AutoPlacedIds.Num() == 0) {
@@ -66,27 +72,91 @@ int32 LayoutAutoPlacedMaterialNodes(UMaterial* Material, UMaterialFunction* Func
   }
 
   TArray<UMaterialExpression*> AutoExprs;
-  TSet<UMaterialExpression*> AutoSet;
   TArray<UMaterialExpression*> FixedExprs;
   for (UMaterialExpression* Expr : AllExprs) {
     if (AutoPlacedIds.Contains(MCP_NODE_ID(Expr))) {
       AutoExprs.Add(Expr);
-      AutoSet.Add(Expr);
     } else {
       FixedExprs.Add(Expr);
     }
   }
-  if (AutoExprs.Num() == 0) {
+  const int32 N = AutoExprs.Num();
+  if (N == 0) {
     return 0;
   }
 
   TMap<UMaterialExpression*, int32> AutoIndex;
-  for (int32 i = 0; i < AutoExprs.Num(); ++i) {
+  for (int32 i = 0; i < N; ++i) {
     AutoIndex.Add(AutoExprs[i], i);
   }
 
-  // Record canonical Main output pin order so branches stay ordered like UE's Main Material node.
-  TMap<UMaterialExpression*, int32> MainPinRank;
+  // Accurate per-expression size estimates (with generous margin for Material Editor thumbnails/swatches).
+  TArray<float> Widths;
+  TArray<float> Heights;
+  Widths.SetNum(N);
+  Heights.SetNum(N);
+  for (int32 i = 0; i < N; ++i) {
+    EstimateMaterialNodeExtent(AutoExprs[i], Widths[i], Heights[i]);
+    Widths[i] = FMath::Max(Widths[i], 208.0f);
+    Heights[i] = FMath::Max(Heights[i], 72.0f);
+  }
+
+  // Pin-center Y offset from node top edge (mirrors McpRuled pin-center alignment so wires stay dead-straight):
+  // Parameter expressions have a taller 2-line title bar ("Name" + "Param (...)"), shifting their first pin ~18px lower.
+  auto EstimatePinOffsetY = [](const UMaterialExpression* Expr, int32 PinIdx) -> float {
+    float BasePinY = 42.0f;
+    if (Expr && (Expr->IsA<UMaterialExpressionVectorParameter>() ||
+                 Expr->IsA<UMaterialExpressionScalarParameter>() ||
+                 Expr->IsA<UMaterialExpressionStaticBoolParameter>())) {
+      BasePinY = 60.0f;
+    }
+    return BasePinY + FMath::Max(0, PinIdx) * 24.0f;
+  };
+
+  auto VisitInputs = [](UMaterialExpression* Consumer, TFunctionRef<void(UMaterialExpression*, int32, int32)> Callback) {
+    for (int32 PinIdx = 0; ; ++PinIdx) {
+      FExpressionInput* Input = Consumer->GetInput(PinIdx);
+      if (!Input) {
+        break;
+      }
+      if (Input->Expression) {
+        Callback(Input->Expression, PinIdx, FMath::Max(0, Input->OutputIndex));
+      }
+    }
+  };
+
+  // Build InAuto (ordered by consumer's input pin index) and OutAuto / OutFixed adjacency.
+  struct FInputEdge { int32 Producer = INDEX_NONE; int32 ConsumerPin = 0; int32 ProducerPin = 0; };
+  struct FOutputEdge { int32 Consumer = INDEX_NONE; int32 ConsumerPin = 0; int32 ProducerPin = 0; };
+  TArray<TArray<FInputEdge>> InAuto;
+  TArray<TArray<FOutputEdge>> OutAuto;
+  TArray<TArray<UMaterialExpression*>> OutFixed;
+  InAuto.SetNum(N);
+  OutAuto.SetNum(N);
+  OutFixed.SetNum(N);
+
+  for (int32 ConsumerIdx = 0; ConsumerIdx < N; ++ConsumerIdx) {
+    VisitInputs(AutoExprs[ConsumerIdx], [&](UMaterialExpression* Prod, int32 PinIdx, int32 ProdOutIdx) {
+      if (const int32* ProdIdx = AutoIndex.Find(Prod)) {
+        if (*ProdIdx != ConsumerIdx) {
+          InAuto[ConsumerIdx].Add({*ProdIdx, PinIdx, ProdOutIdx});
+          OutAuto[*ProdIdx].Add({ConsumerIdx, PinIdx, ProdOutIdx});
+        }
+      }
+    });
+  }
+  for (UMaterialExpression* Fixed : FixedExprs) {
+    VisitInputs(Fixed, [&](UMaterialExpression* Prod, int32 /*PinIdx*/, int32 /*ProdOutIdx*/) {
+      if (const int32* ProdIdx = AutoIndex.Find(Prod)) {
+        OutFixed[*ProdIdx].AddUnique(Fixed);
+      }
+    });
+  }
+
+  // Canonical Main Material output sinks (ordered top-to-bottom like UE's Main Material node) with actual Main pin Y.
+  TArray<int32> Roots;
+  TSet<int32> RootSet;
+  TMap<int32, float> RootMainPinY;
   if (Material) {
     static const EMaterialProperty OrderedProps[] = {
       MP_BaseColor, MP_Metallic, MP_Specular, MP_Roughness, MP_Anisotropy,
@@ -96,88 +166,43 @@ int32 LayoutAutoPlacedMaterialNodes(UMaterial* Material, UMaterialFunction* Func
     };
     for (int32 Rank = 0; Rank < UE_ARRAY_COUNT(OrderedProps); ++Rank) {
       FExpressionInput* MainInput = Material->GetExpressionInputForProperty(OrderedProps[Rank]);
-      if (MainInput && MainInput->Expression && !MainPinRank.Contains(MainInput->Expression)) {
-        MainPinRank.Add(MainInput->Expression, Rank);
-      }
-    }
-  }
-
-  // Build Producer -> Consumers adjacency within AutoExprs, plus track fixed consumers for incremental edits.
-  const int32 N = AutoExprs.Num();
-  TArray<TArray<TPair<int32, int32>>> OutAuto; // (ConsumerIdx, InputPinIdx)
-  OutAuto.SetNum(N);
-  TArray<TArray<UMaterialExpression*>> OutFixed;
-  OutFixed.SetNum(N);
-
-  auto VisitInputs = [](UMaterialExpression* Consumer, TFunctionRef<void(UMaterialExpression*, int32)> Callback) {
-    for (int32 PinIdx = 0; ; ++PinIdx) {
-      FExpressionInput* Input = Consumer->GetInput(PinIdx);
-      if (!Input) {
-        break;
-      }
-      if (Input->Expression) {
-        Callback(Input->Expression, PinIdx);
-      }
-    }
-  };
-
-  for (int32 ConsumerIdx = 0; ConsumerIdx < N; ++ConsumerIdx) {
-    VisitInputs(AutoExprs[ConsumerIdx], [&](UMaterialExpression* Prod, int32 PinIdx) {
-      if (const int32* ProdIdx = AutoIndex.Find(Prod)) {
-        if (*ProdIdx != ConsumerIdx) {
-          OutAuto[*ProdIdx].Emplace(ConsumerIdx, PinIdx);
-        }
-      }
-    });
-  }
-  for (UMaterialExpression* Fixed : FixedExprs) {
-    VisitInputs(Fixed, [&](UMaterialExpression* Prod, int32 /*PinIdx*/) {
-      if (const int32* ProdIdx = AutoIndex.Find(Prod)) {
-        OutFixed[*ProdIdx].AddUnique(Fixed);
-      }
-    });
-  }
-
-  // 1. Longest-path depth from sinks (Depth = 1 sits directly left of Main / consumer).
-  TArray<int32> Depth;
-  Depth.Init(1, N);
-  for (int32 Pass = 0; Pass < N; ++Pass) {
-    bool bChanged = false;
-    for (int32 u = 0; u < N; ++u) {
-      for (const TPair<int32, int32>& Edge : OutAuto[u]) {
-        const int32 v = Edge.Key;
-        if (Depth[u] < Depth[v] + 1) {
-          Depth[u] = Depth[v] + 1;
-          bChanged = true;
+      if (MainInput && MainInput->Expression) {
+        if (const int32* Idx = AutoIndex.Find(MainInput->Expression)) {
+          if (!RootSet.Contains(*Idx)) {
+            Roots.Add(*Idx);
+            RootSet.Add(*Idx);
+            // Main Material node sits at (0, 0); BaseColor pin center is around Y=+36, each pin ~24px apart.
+            RootMainPinY.Add(*Idx, 36.0f + Rank * 24.0f);
+          }
         }
       }
     }
-    if (!bChanged) {
-      break;
+  }
+  // Add any remaining sinks (MaterialFunctionOutput, nodes feeding FixedExprs, or unconnected sinks).
+  for (int32 i = 0; i < N; ++i) {
+    if (OutAuto[i].Num() == 0 && !RootSet.Contains(i)) {
+      Roots.Add(i);
+      RootSet.Add(i);
     }
   }
 
-  int32 MaxDepth = 1;
-  TArray<float> Widths;
-  TArray<float> Heights;
-  Widths.SetNum(N);
-  Heights.SetNum(N);
+  // Identify shared nodes (fed to >1 distinct auto consumer, or fed to both Main and an auto consumer):
+  // defer them until their consumers are placed so they sit cleanly between branches without distorting one branch.
+  TArray<bool> bDeferred;
+  bDeferred.Init(false, N);
   for (int32 i = 0; i < N; ++i) {
-    MaxDepth = FMath::Max(MaxDepth, Depth[i]);
-    EstimateMaterialNodeExtent(AutoExprs[i], Widths[i], Heights[i]);
+    TSet<int32> DistinctConsumers;
+    for (const FOutputEdge& E : OutAuto[i]) {
+      DistinctConsumers.Add(E.Consumer);
+    }
+    if (DistinctConsumers.Num() >= 2 || (DistinctConsumers.Num() >= 1 && RootSet.Contains(i))) {
+      bDeferred[i] = true;
+    }
   }
 
-  // Group indices by column (1 = rightmost, MaxDepth = leftmost).
-  TArray<TArray<int32>> Columns;
-  Columns.SetNum(MaxDepth + 1);
-  for (int32 i = 0; i < N; ++i) {
-    Columns[Depth[i]].Add(i);
-  }
-
-  // Determine right edge anchor: left of any fixed consumers fed by this batch, or left of Main (X=0).
-  float RightAnchorX = -160.0f;
-  float BaseAnchorY = -200.0f;
-  bool bAnchoredToFixed = false;
+  // Determine right-edge anchor: left of fixed consumers if incremental, else left of Main (X=0).
+  float RightAnchorX = -176.0f;
+  float StartLaneY = -128.0f;
   float MinFixedConsumerX = TNumericLimits<float>::Max();
   float SumFixedConsumerY = 0.0f;
   int32 FixedConsumerCount = 0;
@@ -189,98 +214,230 @@ int32 LayoutAutoPlacedMaterialNodes(UMaterial* Material, UMaterialFunction* Func
     }
   }
   if (FixedConsumerCount > 0) {
-    RightAnchorX = MinFixedConsumerX - 140.0f;
-    BaseAnchorY = SumFixedConsumerY / static_cast<float>(FixedConsumerCount);
-    bAnchoredToFixed = true;
+    RightAnchorX = MinFixedConsumerX - 160.0f;
+    StartLaneY = SumFixedConsumerY / static_cast<float>(FixedConsumerCount);
   } else if (FixedExprs.Num() > 0) {
-    // Unrelated fixed expressions exist: place this batch cleanly to their left.
     float LeftmostFixed = 0.0f;
     for (UMaterialExpression* Fixed : FixedExprs) {
       LeftmostFixed = FMath::Min(LeftmostFixed, static_cast<float>(Fixed->MaterialExpressionEditorX));
     }
-    RightAnchorX = LeftmostFixed - 180.0f;
+    RightAnchorX = LeftmostFixed - 200.0f;
   }
 
-  // 2. Compute column X coordinates from right (Col 1) to left (Col MaxDepth).
-  constexpr float ColumnGap = 144.0f;
-  constexpr float RowGap = 56.0f;
-  TArray<float> ColumnX;
-  ColumnX.Init(0.0f, MaxDepth + 1);
-  float CursorRightX = RightAnchorX;
-  for (int32 Col = 1; Col <= MaxDepth; ++Col) {
-    float ColMaxW = 200.0f;
-    for (int32 Idx : Columns[Col]) {
-      ColMaxW = FMath::Max(ColMaxW, Widths[Idx]);
+  constexpr float HGap = 112.0f;      // Clear horizontal wire breathing room between producer and consumer
+  constexpr float InputGap = 40.0f;   // Vertical gap between sibling input subtrees of one consumer
+  constexpr float BranchGap = 112.0f; // Generous vertical separation between Main output swimlanes
+  constexpr float NodePad = 32.0f;    // Minimum clearance for final collision guard
+
+  TArray<FVector2D> Pos;
+  Pos.Init(FVector2D::ZeroVector, N);
+  TArray<bool> Placed;
+  Placed.Init(false, N);
+
+  // Measure and lay out a single exclusive producer subtree right-to-left into local offsets relative to Root.
+  struct FSubtreeLayout {
+    TArray<int32> Nodes;
+    TArray<FVector2D> RelPos;
+    FBox2D Bounds = FBox2D(ForceInit);
+  };
+
+  TFunction<void(int32, FVector2D, TSet<int32>&, FSubtreeLayout&)> BuildSubtree =
+      [&](int32 Node, FVector2D At, TSet<int32>& Visited, FSubtreeLayout& Out)
+  {
+    Visited.Add(Node);
+    Out.Nodes.Add(Node);
+    Out.RelPos.Add(At);
+    Out.Bounds += FBox2D(At, At + FVector2D(Widths[Node], Heights[Node]));
+
+    // Gather exclusive, unplaced, non-deferred input producers ordered by consumer pin index (top-to-bottom).
+    TArray<FInputEdge> ExclusiveInputs;
+    for (const FInputEdge& In : InAuto[Node]) {
+      if (!Placed[In.Producer] && !bDeferred[In.Producer] && !Visited.Contains(In.Producer)) {
+        ExclusiveInputs.Add(In);
+      }
     }
-    ColumnX[Col] = static_cast<float>(SnapToGrid16(CursorRightX - ColMaxW));
-    CursorRightX = ColumnX[Col] - ColumnGap;
+    if (ExclusiveInputs.Num() == 0) {
+      return;
+    }
+
+    // Build each input child subtree first so we know its exact vertical extent (handles tall swatches cleanly).
+    TArray<FSubtreeLayout> ChildTrees;
+    ChildTrees.SetNum(ExclusiveInputs.Num());
+    for (int32 k = 0; k < ExclusiveInputs.Num(); ++k) {
+      BuildSubtree(ExclusiveInputs[k].Producer, FVector2D::ZeroVector, Visited, ChildTrees[k]);
+    }
+
+    // Position children 1 column left of Node by matching actual PIN CENTERS (not node top edges!):
+    // - First input (Pin 0 / main spine) has its output pin center strictly level with Node's input pin center!
+    // - Subsequent inputs (Pin 1+) stack cleanly below the previous child's true bottom with InputGap.
+    const float ChildRightX = static_cast<float>(At.X) - HGap;
+    float NextMinTopY = -TNumericLimits<float>::Max();
+    for (int32 k = 0; k < ExclusiveInputs.Num(); ++k) {
+      const FSubtreeLayout& Child = ChildTrees[k];
+      const int32 ChildRoot = ExclusiveInputs[k].Producer;
+      const float ChildRootX = ChildRightX - Widths[ChildRoot];
+      const float ConsumerPinY = static_cast<float>(At.Y) + EstimatePinOffsetY(AutoExprs[Node], ExclusiveInputs[k].ConsumerPin);
+      const float ProducerPinOffsetY = EstimatePinOffsetY(AutoExprs[ChildRoot], ExclusiveInputs[k].ProducerPin);
+      float DesiredRootY = ConsumerPinY - ProducerPinOffsetY;
+      const float DesiredMinY = DesiredRootY + static_cast<float>(Child.Bounds.Min.Y);
+      if (DesiredMinY < NextMinTopY) {
+        DesiredRootY += (NextMinTopY - DesiredMinY);
+      }
+      const FVector2D Shift(ChildRootX, DesiredRootY);
+      for (int32 m = 0; m < Child.Nodes.Num(); ++m) {
+        const FVector2D NodePos = Child.RelPos[m] + Shift;
+        Out.Nodes.Add(Child.Nodes[m]);
+        Out.RelPos.Add(NodePos);
+        Out.Bounds += FBox2D(NodePos, NodePos + FVector2D(Widths[Child.Nodes[m]], Heights[Child.Nodes[m]]));
+      }
+      NextMinTopY = DesiredRootY + static_cast<float>(Child.Bounds.Max.Y) + InputGap;
+    }
+  };
+
+  // Track occupied boxes (including any FixedExprs) so deferred nodes and lanes never collide.
+  TArray<FBox2D> Occupied;
+  for (UMaterialExpression* Fixed : FixedExprs) {
+    float FW = 200.0f, FH = 72.0f;
+    EstimateMaterialNodeExtent(Fixed, FW, FH);
+    const FVector2D FPos(Fixed->MaterialExpressionEditorX, Fixed->MaterialExpressionEditorY);
+    Occupied.Emplace(FPos, FPos + FVector2D(FW, FH));
   }
 
-  // 3. Order and place Y column-by-column from right (Col 1) to left (Col MaxDepth) using barycenter.
-  TArray<float> NodeY;
-  NodeY.Init(0.0f, N);
-  TArray<bool> PlacedY;
-  PlacedY.Init(false, N);
+  auto IsBoxClear = [&](const FBox2D& Cand) -> bool {
+    const FBox2D Grown(Cand.Min - FVector2D(NodePad), Cand.Max + FVector2D(NodePad));
+    for (const FBox2D& Box : Occupied) {
+      if (Grown.Min.X < Box.Max.X && Box.Min.X < Grown.Max.X &&
+          Grown.Min.Y < Box.Max.Y && Box.Min.Y < Grown.Max.Y) {
+        return false;
+      }
+    }
+    return true;
+  };
 
-  for (int32 Col = 1; Col <= MaxDepth; ++Col) {
-    TArray<int32>& Bucket = Columns[Col];
-    if (Bucket.Num() == 0) {
+  // 1. Place each Main output swimlane top-to-bottom, aligning the branch root's output pin to Main's actual pin Y
+  //    whenever it clears the previous swimlane (keeps BaseColor -> Main.BaseColor dead-straight!).
+  float LaneCursorY = -TNumericLimits<float>::Max();
+  for (int32 Root : Roots) {
+    if (Placed[Root] || bDeferred[Root]) {
       continue;
     }
-    TMap<int32, float> DesiredY;
-    for (int32 u : Bucket) {
-      float SumY = 0.0f;
-      int32 Weight = 0;
-      for (const TPair<int32, int32>& Edge : OutAuto[u]) {
-        const int32 v = Edge.Key;
-        if (PlacedY[v]) {
-          // Bias slightly by target input pin index so upper input pins sort above lower input pins.
-          SumY += NodeY[v] + 36.0f + Edge.Value * 26.0f;
-          ++Weight;
+    TSet<int32> Visited;
+    FSubtreeLayout Tree;
+    BuildSubtree(Root, FVector2D::ZeroVector, Visited, Tree);
+
+    const float RootX = RightAnchorX - Widths[Root];
+    float RootY = 0.0f;
+    if (const float* MainPinY = RootMainPinY.Find(Root)) {
+      RootY = (*MainPinY) - EstimatePinOffsetY(AutoExprs[Root], 0);
+    } else {
+      RootY = (LaneCursorY > -1e20f ? LaneCursorY : StartLaneY) - static_cast<float>(Tree.Bounds.Min.Y);
+    }
+    if (LaneCursorY > -1e20f && RootY + static_cast<float>(Tree.Bounds.Min.Y) < LaneCursorY) {
+      RootY = LaneCursorY - static_cast<float>(Tree.Bounds.Min.Y);
+    }
+    const FVector2D Offset(RootX, RootY);
+    for (int32 m = 0; m < Tree.Nodes.Num(); ++m) {
+      const int32 Idx = Tree.Nodes[m];
+      // Keep exact pixel Y so pin centers stay dead-straight across different title-bar heights; snap X to 16px grid.
+      Pos[Idx] = FVector2D(SnapToGrid16(Tree.RelPos[m].X + Offset.X),
+                           FMath::RoundToInt(Tree.RelPos[m].Y + Offset.Y));
+      Placed[Idx] = true;
+      Occupied.Emplace(Pos[Idx], Pos[Idx] + FVector2D(Widths[Idx], Heights[Idx]));
+    }
+    LaneCursorY = RootY + static_cast<float>(Tree.Bounds.Max.Y) + BranchGap;
+  }
+
+  // 2. Place deferred shared nodes (and any upstream trees feeding only them) in reverse topological passes:
+  //    each shared node sits 1 column left of its leftmost consumer, centered vertically between its consumers!
+  for (int32 Pass = 0; Pass < N; ++Pass) {
+    bool bProgress = false;
+    for (int32 i = 0; i < N; ++i) {
+      if (Placed[i]) {
+        continue;
+      }
+      // Wait until all auto consumers of i are placed (when possible).
+      bool bAllConsumersPlaced = true;
+      float MinConsumerX = RightAnchorX + HGap;
+      float MinConsumerY = TNumericLimits<float>::Max();
+      float MaxConsumerY = -TNumericLimits<float>::Max();
+      int32 ConsumerCount = 0;
+      for (const FOutputEdge& Out : OutAuto[i]) {
+        if (!Placed[Out.Consumer]) {
+          bAllConsumersPlaced = false;
+          break;
+        }
+        MinConsumerX = FMath::Min(MinConsumerX, static_cast<float>(Pos[Out.Consumer].X));
+        const float PinY = static_cast<float>(Pos[Out.Consumer].Y) + Out.ConsumerPin * 28.0f;
+        MinConsumerY = FMath::Min(MinConsumerY, PinY);
+        MaxConsumerY = FMath::Max(MaxConsumerY, PinY);
+        ++ConsumerCount;
+      }
+      if (!bAllConsumersPlaced && Pass < N - 1) {
+        continue;
+      }
+
+      TSet<int32> Visited;
+      FSubtreeLayout Tree;
+      bDeferred[i] = false;
+      BuildSubtree(i, FVector2D::ZeroVector, Visited, Tree);
+
+      const float TargetX = (ConsumerCount > 0) ? (MinConsumerX - HGap - Widths[i]) : (RightAnchorX - Widths[i]);
+      const float TargetY = (ConsumerCount > 0)
+          ? ((MinConsumerY + MaxConsumerY) * 0.5f - Heights[i] * 0.4f)
+          : (LaneCursorY - static_cast<float>(Tree.Bounds.Min.Y));
+
+      // Search nearby collision-free slot starting at (TargetX, TargetY): prefer staying near midpoint Y,
+      // nudging slightly up/down or stepping left if occupied.
+      FVector2D Chosen(TargetX, TargetY);
+      bool bFound = false;
+      for (int32 ColStep = 0; ColStep <= 4 && !bFound; ++ColStep) {
+        const float CandX = TargetX - ColStep * (Widths[i] * 0.6f + HGap);
+        for (int32 RowStep = 0; RowStep <= 16 && !bFound; ++RowStep) {
+          const int32 Signs[2] = {1, -1};
+          const int32 SignCount = (RowStep == 0) ? 1 : 2;
+          for (int32 S = 0; S < SignCount; ++S) {
+            const float CandY = TargetY + Signs[S] * RowStep * 48.0f;
+            const FVector2D CandOffset(CandX, CandY);
+            bool bAllClear = true;
+            for (int32 m = 0; m < Tree.Nodes.Num(); ++m) {
+              const int32 Idx = Tree.Nodes[m];
+              const FVector2D NP = Tree.RelPos[m] + CandOffset;
+              if (!IsBoxClear(FBox2D(NP, NP + FVector2D(Widths[Idx], Heights[Idx])))) {
+                bAllClear = false;
+                break;
+              }
+            }
+            if (bAllClear) {
+              Chosen = CandOffset;
+              bFound = true;
+              break;
+            }
+          }
         }
       }
-      for (UMaterialExpression* Fixed : OutFixed[u]) {
-        SumY += static_cast<float>(Fixed->MaterialExpressionEditorY);
-        ++Weight;
+
+      for (int32 m = 0; m < Tree.Nodes.Num(); ++m) {
+        const int32 Idx = Tree.Nodes[m];
+        Pos[Idx] = FVector2D(SnapToGrid16(Tree.RelPos[m].X + Chosen.X),
+                             SnapToGrid16(Tree.RelPos[m].Y + Chosen.Y));
+        Placed[Idx] = true;
+        Occupied.Emplace(Pos[Idx], Pos[Idx] + FVector2D(Widths[Idx], Heights[Idx]));
       }
-      if (Weight > 0) {
-        DesiredY.Add(u, SumY / static_cast<float>(Weight));
-      } else if (const int32* Rank = MainPinRank.Find(AutoExprs[u])) {
-        DesiredY.Add(u, -240.0f + (*Rank) * 140.0f);
-      } else {
-        DesiredY.Add(u, bAnchoredToFixed ? BaseAnchorY : (-240.0f + u * 80.0f));
-      }
+      LaneCursorY = FMath::Max(LaneCursorY, static_cast<float>(Chosen.Y + Tree.Bounds.Max.Y) + BranchGap);
+      bProgress = true;
     }
-
-    Bucket.Sort([&](int32 A, int32 B) {
-      const float YA = DesiredY.FindRef(A);
-      const float YB = DesiredY.FindRef(B);
-      if (!FMath::IsNearlyEqual(YA, YB, 0.5f)) {
-        return YA < YB;
-      }
-      return A < B;
-    });
-
-    // Stack nodes in sorted order near their desired Y while strictly preventing vertical overlap.
-    float MinAllowedY = -TNumericLimits<float>::Max();
-    for (int32 u : Bucket) {
-      float TargetTop = DesiredY.FindRef(u) - Heights[u] * 0.35f;
-      if (TargetTop < MinAllowedY) {
-        TargetTop = MinAllowedY;
-      }
-      const int32 SnappedY = SnapToGrid16(TargetTop);
-      NodeY[u] = static_cast<float>(SnappedY);
-      PlacedY[u] = true;
-      MinAllowedY = NodeY[u] + Heights[u] + RowGap;
+    if (!bProgress) {
+      break;
     }
   }
 
   // Apply final coordinates to expressions (and sync EdGraphNode if open in editor).
+  // Preserve exact Y so pin centers stay dead-straight across nodes with different title bar heights.
   int32 MovedCount = 0;
   for (int32 i = 0; i < N; ++i) {
     UMaterialExpression* Expr = AutoExprs[i];
-    const int32 NewX = SnapToGrid16(ColumnX[Depth[i]]);
-    const int32 NewY = SnapToGrid16(NodeY[i]);
+    const int32 NewX = SnapToGrid16(static_cast<float>(Pos[i].X));
+    const int32 NewY = FMath::RoundToInt(static_cast<float>(Pos[i].Y));
     if (Expr->MaterialExpressionEditorX != NewX || Expr->MaterialExpressionEditorY != NewY) {
       Expr->Modify();
       Expr->MaterialExpressionEditorX = NewX;

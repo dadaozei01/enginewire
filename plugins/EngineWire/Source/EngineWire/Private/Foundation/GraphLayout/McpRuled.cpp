@@ -569,11 +569,20 @@ private:
         };
         TArray<FChild> Kids;
         const FShape& Reader = P.Shapes[Consumer];
+        float ReservedUpperSharedPinY = -TNumericLimits<float>::Max();
         for (const int32 Link : In[Consumer])
         {
             const FLink& Each = P.Links[Link];
-            if (Each.bExec || Done[Each.From] || SharedPure[Each.From] || IsExecShape(P.Shapes[Each.From]) ||
-                !P.Shapes[Each.From].DataOut.IsValidIndex(Each.FromPin) || !Reader.DataIn.IsValidIndex(Each.ToPin))
+            if (Each.bExec || !P.Shapes[Each.From].DataOut.IsValidIndex(Each.FromPin) || !Reader.DataIn.IsValidIndex(Each.ToPin))
+            {
+                continue;
+            }
+            if (SharedPure[Each.From] && !Done[Each.From])
+            {
+                ReservedUpperSharedPinY = FMath::Max(ReservedUpperSharedPinY, Reader.DataIn[Each.ToPin]);
+                continue;
+            }
+            if (Done[Each.From] || SharedPure[Each.From] || IsExecShape(P.Shapes[Each.From]))
             {
                 continue;
             }
@@ -594,9 +603,18 @@ private:
         {
             return;
         }
+        // If a deferred shared pure feeds an input pin above Kids[0], keep Kids[0]'s top clear of that upper
+        // pin's horizontal corridor so the shared wire passes straight into the upper pin without crossing Kids[0].
+        const bool bReserveUpper = (ReservedUpperSharedPinY > -1.0e20f && ReservedUpperSharedPinY < Kids[0].Target);
+        const float MinKidsTopY = bReserveUpper ? (ReservedUpperSharedPinY + K.InputGap) : -TNumericLimits<float>::Max();
         if (Kids.Num() == 1)
         {
-            Part.Append(Kids[0].Tree, FVector2D(0.0, AtY + Kids[0].Target - Kids[0].Anchor));
+            float OffsetY = Kids[0].Target - Kids[0].Anchor;
+            if (bReserveUpper)
+            {
+                OffsetY = FMath::Max(OffsetY, MinKidsTopY - static_cast<float>(Kids[0].Box.Min.Y));
+            }
+            Part.Append(Kids[0].Tree, FVector2D(0.0, AtY + OffsetY));
             return;
         }
         bool bAllLeaves = true;
@@ -614,7 +632,15 @@ private:
                 const FChild& Lower = Kids[Index + 1];
                 Pitch = FMath::Max(Pitch, (Upper.Box.Max.Y - Upper.Anchor) + K.InputGap + (Lower.Anchor - Lower.Box.Min.Y));
             }
-            const float First = (Kids[0].Target + Kids.Last().Target) * 0.5f - (Kids.Num() - 1) * Pitch * 0.5f;
+            float First = (Kids[0].Target + Kids.Last().Target) * 0.5f - (Kids.Num() - 1) * Pitch * 0.5f;
+            if (bReserveUpper)
+            {
+                const float Kid0Top = First - Kids[0].Anchor + static_cast<float>(Kids[0].Box.Min.Y);
+                if (Kid0Top < MinKidsTopY)
+                {
+                    First += (MinKidsTopY - Kid0Top);
+                }
+            }
             for (int32 Index = 0; Index < Kids.Num(); ++Index)
             {
                 const FChild& Kid = Kids[Index];
@@ -634,6 +660,7 @@ private:
             const FVector2D Pos0(Kids[0].Tree.At[NodeAt].X, Kids[0].Tree.At[NodeAt].Y - Kids[0].Anchor);
             Placed.Add(BoxAt(Kids[0].Tree.Nodes[NodeAt], Pos0));
         }
+        bool bHasBypassWire = false;
         for (int32 Index = 1; Index < Kids.Num(); ++Index)
         {
             const FChild& Kid = Kids[Index];
@@ -651,6 +678,23 @@ private:
                         Line = FMath::Max(Line, static_cast<float>(Earlier.Max.Y + K.InputGap + Kid.Anchor - LocalMinY));
                     }
                 }
+                // Earlier sibling roots placed further left (e.g. BasePos in col -2 feeding MakeArray[0])
+                // send a horizontal wire from EarlierRoot.MaxX to Consumer (X = 0) at Y = RelY[E].
+                // Keep any intermediate node sitting between EarlierRoot.MaxX and 0 below that wire corridor.
+                for (int32 E = 0; E < Index; ++E)
+                {
+                    if (Kids[E].Tree.Nodes.Num() > 0)
+                    {
+                        const int32 EarlierRoot = Kids[E].Tree.Nodes[0];
+                        const float EarlierRootMaxX = static_cast<float>(Kids[E].Tree.At[0].X) + P.Shapes[EarlierRoot].Width;
+                        if (MaxX > EarlierRootMaxX - K.NodePad && MinX < K.NodePad)
+                        {
+                            constexpr float WireClear = 6.0f;
+                            Line = FMath::Max(Line, RelY[E] + WireClear + Kid.Anchor - LocalMinY);
+                            bHasBypassWire = true;
+                        }
+                    }
+                }
             }
             RelY[Index] = Line;
             for (int32 NodeAt = 0; NodeAt < Kid.Tree.Nodes.Num(); ++NodeAt)
@@ -659,10 +703,84 @@ private:
                 Placed.Add(BoxAt(Kid.Tree.Nodes[NodeAt], PosK));
             }
         }
-        const float Shift = (Kids[0].Target + Kids.Last().Target) * 0.5f - (RelY[0] + RelY.Last()) * 0.5f;
+        // Principle 1 (Top-Pin Anchoring): when an earlier far-left sibling sends a straight bypass wire into
+        // the top pin (e.g. BasePos -> MakeArray[0]), anchor Kids[0] directly at Kids[0].Target instead of
+        // lifting the whole stack up to center it — maximizing straight horizontal wires.
+        float Shift = bHasBypassWire
+            ? (Kids[0].Target - RelY[0])
+            : ((Kids[0].Target + Kids.Last().Target) * 0.5f - (RelY[0] + RelY.Last()) * 0.5f);
+        if (bReserveUpper)
+        {
+            const float Kid0Top = Shift + RelY[0] - Kids[0].Anchor + static_cast<float>(Kids[0].Box.Min.Y);
+            if (Kid0Top < MinKidsTopY)
+            {
+                Shift += (MinKidsTopY - Kid0Top);
+            }
+        }
+        const int32 PartStart = Part.Nodes.Num();
         for (int32 Index = 0; Index < Kids.Num(); ++Index)
         {
             Part.Append(Kids[Index].Tree, FVector2D(0.0, AtY + Shift + RelY[Index] - Kids[Index].Anchor));
+        }
+        // Principle 2 (Upper-to-Top / Lower-to-Bottom Symmetry): if a pure leaf inside this subtree feeds
+        // >= 2 sibling nodes in Part exclusively through lower input pins (ToPin > 0, e.g. PatrolOffset -> +.B and -.B),
+        // align it with the bottom-most consumer pin when collision-free, forming a clean symmetric weave with
+        // an extra straight horizontal wire at the bottom.
+        for (int32 Pi = PartStart; Pi < Part.Nodes.Num(); ++Pi)
+        {
+            const int32 Leaf = Part.Nodes[Pi];
+            if (In[Leaf].Num() > 0)
+            {
+                continue;
+            }
+            int32 PartConsumers = 0;
+            bool bAllLowerPins = true;
+            double MaxTargetY = -TNumericLimits<double>::Max();
+            for (const int32 OutLink : Out[Leaf])
+            {
+                const FLink& E = P.Links[OutLink];
+                if (E.bExec || E.bDelegate || !P.Shapes[Leaf].DataOut.IsValidIndex(E.FromPin) ||
+                    !P.Shapes[E.To].DataIn.IsValidIndex(E.ToPin))
+                {
+                    continue;
+                }
+                if (E.ToPin == 0)
+                {
+                    bAllLowerPins = false;
+                    break;
+                }
+                const int32 ToIdx = Part.Nodes.Find(E.To);
+                if (ToIdx != INDEX_NONE)
+                {
+                    ++PartConsumers;
+                    const double TargetY = Part.At[ToIdx].Y + P.Shapes[E.To].DataIn[E.ToPin] - P.Shapes[Leaf].DataOut[E.FromPin];
+                    MaxTargetY = FMath::Max(MaxTargetY, TargetY);
+                }
+            }
+            if (bAllLowerPins && PartConsumers >= 2 && MaxTargetY > Part.At[Pi].Y + 4.0)
+            {
+                const FVector2D CandAt(Part.At[Pi].X, MaxTargetY);
+                const FBox2D CandBox = BoxAt(Leaf, CandAt);
+                bool bBlocked = false;
+                for (int32 OtherIdx = PartStart; OtherIdx < Part.Nodes.Num(); ++OtherIdx)
+                {
+                    if (OtherIdx == Pi)
+                    {
+                        continue;
+                    }
+                    const FBox2D OtherBox = BoxAt(Part.Nodes[OtherIdx], Part.At[OtherIdx]);
+                    if (CandBox.Min.X - K.NodePad < OtherBox.Max.X && OtherBox.Min.X - K.NodePad < CandBox.Max.X &&
+                        CandBox.Min.Y - K.InputGap < OtherBox.Max.Y && OtherBox.Min.Y - K.InputGap < CandBox.Max.Y)
+                    {
+                        bBlocked = true;
+                        break;
+                    }
+                }
+                if (!bBlocked)
+                {
+                    Part.At[Pi].Y = MaxTargetY;
+                }
+            }
         }
     }
 
@@ -742,12 +860,29 @@ private:
         }
         if (Extent.bIsValid && InRegion != Floating)
         {
-            const FBox2D Grown(Extent.Min - FVector2D(K.RegionGap), Extent.Max + FVector2D(K.RegionGap));
+            const FBox2D* OwnRegionBox = RegionBox.Find(InRegion);
+            const FBox2D GrownRegion(Extent.Min - FVector2D(K.RegionGap), Extent.Max + FVector2D(K.RegionGap));
+            const FBox2D GrownTight(Extent.Min - FVector2D(K.NodePad), Extent.Max + FVector2D(K.NodePad));
             for (const TPair<int32, FBox2D>& Other : RegionBox)
             {
-                if (Other.Key != InRegion && Cross(Grown, Other.Value))
+                if (Other.Key == InRegion)
                 {
-                    Need = FMath::Max(Need, static_cast<float>(Other.Value.Max.Y + K.RegionGap - Extent.Min.Y));
+                    continue;
+                }
+                // Only relax RegionGap -> NodePad against LOCKED comment obstacles (Other.Key == Floating)
+                // that already sit within RegionGap of InRegion on the existing graph. Movable regions keep
+                // full RegionGap so TryPushDown pushes them down cleanly instead of crowding them.
+                bool bAlreadyClose = false;
+                if (Other.Key == Floating && OwnRegionBox && OwnRegionBox->bIsValid)
+                {
+                    const FBox2D OwnGrown(OwnRegionBox->Min - FVector2D(K.RegionGap), OwnRegionBox->Max + FVector2D(K.RegionGap));
+                    bAlreadyClose = Cross(OwnGrown, Other.Value);
+                }
+                const FBox2D& CheckBox = bAlreadyClose ? GrownTight : GrownRegion;
+                const float Pad = bAlreadyClose ? K.NodePad : K.RegionGap;
+                if (Cross(CheckBox, Other.Value))
+                {
+                    Need = FMath::Max(Need, static_cast<float>(Other.Value.Max.Y + Pad - Extent.Min.Y));
                 }
             }
             // A row that slid here: its white line, from where it started, must not run through another region.
@@ -1898,6 +2033,36 @@ private:
                     }
                 }
             }
+            // If any earlier exec node in this row forks to a downward branch (ExecOut > 1), keep this node's
+            // exclusive pure inputs strictly to the right of that fork's right edge so the fork's downward
+            // exec wire drops through a clean vertical corridor instead of slicing through our pure nodes.
+            if (Data.Nodes.Num() > 0 && Row.Num() > 0)
+            {
+                for (int32 EarlierIdx = 0; EarlierIdx < Row.Num(); ++EarlierIdx)
+                {
+                    const int32 ForkNode = Row[EarlierIdx];
+                    int32 WiredExecOut = 0;
+                    for (const int32 LinkIdx : Out[ForkNode])
+                    {
+                        if (P.Links[LinkIdx].bExec)
+                        {
+                            ++WiredExecOut;
+                        }
+                    }
+                    if (WiredExecOut > 1)
+                    {
+                        const int32 ForkAt = Part.Nodes.Find(ForkNode);
+                        if (ForkAt != INDEX_NONE)
+                        {
+                            const float ForkClearX = static_cast<float>(Part.At[ForkAt].X) + P.Shapes[ForkNode].Width + K.ExecGap + 48.0f;
+                            for (int32 DataIndex = 0; DataIndex < Data.Nodes.Num(); ++DataIndex)
+                            {
+                                X = FMath::Max(X, ForkClearX - static_cast<float>(Data.At[DataIndex].X));
+                            }
+                        }
+                    }
+                }
+            }
             // Keep a row that begins at an entry/event from sending its pure data branches behind the entry's left edge.
             if (Row.Num() > 0 && P.Shapes[Start.Node].ExecIn < 0.0f)
             {
@@ -2173,7 +2338,22 @@ private:
                     }
                 }
             }
+            // For a secondary branch (e.g. Sequence Then 1 / Then 2) carrying its own multi-stage exclusive
+            // pure calculation chain (PartBounds.Min.X < -260), shift the branch row right so its exclusive
+            // calculation chain stays cleanly inside this swimlane right of the parent fork (e.g. Sequence)
+            // instead of spilling left into the shared pure cluster.
+            if (Start.bSide && Start.Link != INDEX_NONE)
+            {
+                const int32 ForkNode = P.Links[Start.Link].From;
+                const FBox2D PartBounds = Bounds(P, Part);
+                if (PartBounds.bIsValid && PartBounds.Min.X < -260.0)
+                {
+                    const double DesiredLeft = Pos[ForkNode].X + K.DataGap;
+                    Want.X = FMath::Max(Want.X, DesiredLeft - PartBounds.Min.X);
+                }
+            }
         }
+        // after the already placed execution body. Placing it beside the loop puts its terminal back inside it.
         // A function result reached from a loop's Completed (or an early exit sharing that result) belongs
         // after the already placed execution body. Placing it beside the loop puts its terminal back inside it.
         const FShape& FirstShape = P.Shapes[Start.Node];
@@ -2186,6 +2366,24 @@ private:
                 {
                     Want.X = FMath::Max(Want.X, Pos[PlacedNode].X + P.Shapes[PlacedNode].Width + K.ExecGap);
                     Want.Y = FMath::Max(Want.Y, Pos[PlacedNode].Y + P.Shapes[PlacedNode].Height + K.RowGap + FirstShape.ExecIn);
+                }
+            }
+        }
+        // Also track a shared Return node (ExecOut == 0 with >= 2 incoming exec links) reached inline along a row
+        // so the post-pass in Solve() settles it cleanly below all body rows even under right-to-left branch DFS.
+        if (Row.Num() > 0)
+        {
+            const int32 TailNode = Row.Last();
+            if (P.Shapes[TailNode].ExecIn >= 0.0f && P.Shapes[TailNode].ExecOut.Num() == 0)
+            {
+                int32 ExecInCount = 0;
+                for (const int32 Link : In[TailNode])
+                {
+                    if (P.Links[Link].bExec) { ++ExecInCount; }
+                }
+                if (ExecInCount >= 2)
+                {
+                    TerminalRows.Add(TailNode);
                 }
             }
         }
@@ -2215,6 +2413,30 @@ private:
             RowOfBreak.Add(Break.Link, Part.Nodes);
             RowLeftOfBreak.Add(Break.Link, Pos[Row[0]].X);
             Branches.Insert(Break, 0);
+        }
+        // Order secondary branches from right-to-left along the current row (preserving pin order on the same
+        // node) so inner sub-branches of an earlier fork (e.g. Branch0.False inside Sequence.Then0) finish
+        // inside their own swimlane BEFORE outer sibling branches (Sequence.Then1 / Then2) start — 0 white crossings!
+        if (Branches.Num() > 1)
+        {
+            Branches.StableSort([this](const FStart& A, const FStart& B)
+            {
+                if (A.bBreak != B.bBreak)
+                {
+                    return A.bBreak;
+                }
+                if (A.Link != INDEX_NONE && B.Link != INDEX_NONE)
+                {
+                    const int32 FromA = P.Links[A.Link].From;
+                    const int32 FromB = P.Links[B.Link].From;
+                    if (FromA != FromB)
+                    {
+                        return Pos[FromA].X > Pos[FromB].X;
+                    }
+                    return P.Links[A.Link].FromPin < P.Links[B.Link].FromPin;
+                }
+                return false;
+            });
         }
         Queue.Insert(Branches, 0);
     }
@@ -2321,6 +2543,7 @@ private:
             }
             double MinConsumerX = TNumericLimits<double>::Max();
             TArray<double> TargetYs;
+            TArray<TPair<double, double>> ConsumerXY;
             for (const int32 Link : Out[Node])
             {
                 const FLink& Each = P.Links[Link];
@@ -2334,14 +2557,30 @@ private:
                     continue;
                 }
                 MinConsumerX = FMath::Min(MinConsumerX, Pos[Each.To].X);
-                TargetYs.Add(Pos[Each.To].Y + Reader.DataIn[Each.ToPin] - P.Shapes[Node].DataOut[Each.FromPin]);
+                const double TY = Pos[Each.To].Y + Reader.DataIn[Each.ToPin] - P.Shapes[Node].DataOut[Each.FromPin];
+                TargetYs.Add(TY);
+                ConsumerXY.Add(TPair<double, double>(Pos[Each.To].X, TY));
             }
             if (TargetYs.Num() == 0)
             {
                 continue;
             }
             TargetYs.Sort();
-            const double MedianY = TargetYs[TargetYs.Num() / 2];
+            const int32 Mid = TargetYs.Num() / 2;
+            double MedianY = (TargetYs.Num() % 2 == 0)
+                ? (TargetYs[Mid - 1] + TargetYs[Mid]) * 0.5
+                : TargetYs[Mid];
+            // If this shared pure feeds both a near consumer (at MinConsumerX) and a farther consumer whose
+            // target pin sits at the very top (e.g. BasePos -> MakeArray[0] bypassing BasePos -> + / -),
+            // align with that topmost far pin so the bypass wire runs straight horizontally above the near nodes.
+            for (const TPair<double, double>& CXY : ConsumerXY)
+            {
+                if (CXY.Key > MinConsumerX + 120.0 && CXY.Value <= TargetYs[0] + 1.0)
+                {
+                    MedianY = CXY.Value;
+                    break;
+                }
+            }
             double WantX = MinConsumerX - K.DataGap - Width(Node);
             for (const int32 ExecProd : TransitiveExecProducers[Node])
             {

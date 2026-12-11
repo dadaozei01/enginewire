@@ -274,7 +274,6 @@ bool BuildForms(UBlueprint* Blueprint, const TArray<FSExpr>& Forms, const TArray
         // Compute the maximum anchored X (from Entry or any Kept exec predecessor) reaching each node
         // along acyclic forward exec paths (skipping true goto/loop back-edges via ancestor tracking).
         TMap<UEdGraphNode*, int32> MaxAnchorX;
-        MaxAnchorX.Add(EntryNode, EntryNode->NodePosX);
         TSet<UEdGraphNode*> OnStack;
         TSet<UEdGraphNode*> InvertedKept;
 

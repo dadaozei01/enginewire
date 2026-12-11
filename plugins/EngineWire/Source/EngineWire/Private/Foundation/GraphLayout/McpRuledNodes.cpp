@@ -1321,7 +1321,7 @@ float LayoutNodes(UEdGraph* Graph, const TArray<UEdGraphNode*>& Free, const FVec
         AddOutputs(Pins[From].ExecOut, true);
         AddOutputs(Pins[From].DataOut, false);
     }
-    Problem.Origin = Origin ? *Origin : (Fixed.bIsValid ? FVector2D(Fixed.Min.X, Fixed.Max.Y + 200.0f) : FVector2D::ZeroVector);
+    Problem.Origin = Origin ? *Origin : (Fixed.bIsValid ? FVector2D(Fixed.Min.X, Fixed.Max.Y + FMath::Max(256.0f, Params.RegionGap + 32.0f)) : FVector2D::ZeroVector);
     const bool bAllNodesFree = !Fixed.bIsValid;
     const bool bUseCommentPartition = Params.bAllowMovingExisting && bAllNodesFree && CommentGroups.Num() > 0;
     FSolution Solution;
