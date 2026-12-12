@@ -514,6 +514,19 @@ void LayoutAutoPlacedNodes(UBlueprint* Blueprint, const FBatchState& State,
             InitialOrder.Add(Node);
         }
     }
+    // A batch consisting exclusively of new value producers can be solved
+    // against fixed readers. Expanding from their input pins into old execution
+    // chains would move unrelated event lanes and invalidate comment ownership.
+    bool bOnlyNewInputs = !InitialOrder.IsEmpty() && !State.LinkChanges.IsEmpty();
+    for (const UEdGraphNode* Node : InitialOrder)
+    {
+        if (HasVisibleExecPin(Node) || Node->IsA<UEdGraphNode_Comment>() ||
+            State.ExistingGuids.Contains(Node->NodeGuid.ToString())) { bOnlyNewInputs = false; }
+    }
+    for (const FBatchLinkChange& Change : State.LinkChanges)
+    {
+        if (Change.bExec || !State.AutoPlacedGuids.Contains(Change.FromGuid)) { bOnlyNewInputs = false; }
+    }
     const auto IsFixedAnchor = [&State](const UEdGraphNode* Node) -> bool
     {
         if (!Node || Node->IsA<UEdGraphNode_Comment>())
@@ -906,6 +919,11 @@ void LayoutAutoPlacedNodes(UBlueprint* Blueprint, const FBatchState& State,
         }
     }
 
+    if (bOnlyNewInputs)
+    {
+        FreeNodes = TSet<UEdGraphNode*>(InitialOrder);
+    }
+
     if (FreeNodes.Num() == 0)
     {
         return;
@@ -957,6 +975,7 @@ void LayoutAutoPlacedNodes(UBlueprint* Blueprint, const FBatchState& State,
         Params.bProtectExistingComments = true;
         Params.bRouteBackwardExecs = true;
         Params.bRouteLongDataEdges = true;
+        if (bOnlyNewInputs) { Params.bAllowMovingExisting = false; }
         TArray<UEdGraphNode*> AddedNodes;
         TArray<UEdGraphNode*> UpdatedComments;
         FString Failure;

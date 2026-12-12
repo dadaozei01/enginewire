@@ -2,6 +2,7 @@
 
 #if WITH_DEV_AUTOMATION_TESTS
 #include "Misc/AutomationTest.h"
+#include "Foundation/GraphLayout/McpWireGeometry.h"
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMcpRuledTest, "EngineWire.Foundation.GraphLayout.Ruled",
                                  EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -594,8 +595,41 @@ bool FMcpRuledTest::RunTest(const FString& Parameters)
         McpRuled::FParams RouteDataParams = Params;
         RouteDataParams.bRouteLongDataEdges = true;
         const FSolution RoutedOut = McpRuled::Solve(SharedPureProb, RouteDataParams);
-        TestTrue(TEXT("opt-in long fanout data wire gets tidy reroute breaks"),
-            RoutedOut.Breaks.Num() >= 1);
+        for (const auto& Route : RoutedOut.Breaks)
+        {
+            const auto& Edge = SharedPureProb.Links[Route.Link];
+            if (Edge.bExec) { continue; }
+            const auto& Src = SharedPureProb.Shapes[Edge.From];
+            const auto& Dst = SharedPureProb.Shapes[Edge.To];
+            const McpWireGeometry::FWire Direct(
+                RoutedOut.Pos[Edge.From] + FVector2D(Src.Width, Src.DataOut[Edge.FromPin]),
+                RoutedOut.Pos[Edge.To] + FVector2D(0, Dst.DataIn[Edge.ToPin]));
+            bool bBlocked = false;
+            for (int32 I = 0; I < SharedPureProb.Shapes.Num(); ++I)
+            {
+                if (I == Edge.From || I == Edge.To) { continue; }
+                const auto& Shape = SharedPureProb.Shapes[I];
+                bBlocked |= Direct.Crosses(FBox2D(RoutedOut.Pos[I], RoutedOut.Pos[I] + FVector2D(Shape.Width, Shape.Height)));
+            }
+            TestTrue(TEXT("A fanout bypass requires a real blocker"), bBlocked);
+        }
+    }
+    {
+        FProblem Fan;
+        Fan.Shapes = {Pure(0)};
+        Fan.Free = {false};
+        Fan.Pos = {FVector2D(0, 1200)};
+        for (int32 I = 1; I <= 4; ++I)
+        {
+            Fan.Shapes.Add(Exec(160, 100, 1, 1));
+            Fan.Free.Add(false);
+            Fan.Pos.Add(FVector2D(1500, I * 200));
+            Fan.Links.Add(FLink{0, 0, I, 0, false});
+            Fan.Links.Last().bWasAutoRouted = true;
+        }
+        auto Opt = Params;
+        Opt.bRouteLongDataEdges = true;
+        TestEqual(TEXT("Clear four-way fanout removes redundant taps"), McpRuled::Solve(Fan, Opt).Breaks.Num(), 0);
     }
     // Inline insert with left-side pure data inputs between two fixed nodes (FixedEvent -> NewCall(with 2 pure inputs) -> FixedAfter):
     // NewCall must stay level on the exec line (pushing Want.X right so its pure inputs clear FixedEvent) instead of dropping down.

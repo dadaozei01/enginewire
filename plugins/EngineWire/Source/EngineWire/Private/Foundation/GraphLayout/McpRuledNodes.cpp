@@ -1,3 +1,4 @@
+#include "Foundation/GraphLayout/McpWireGeometry.h"
 #include "Foundation/GraphLayout/McpRuled.h"
 #include "Foundation/GraphLayout/McpGraphLayoutDiagnostics.h"
 
@@ -532,6 +533,62 @@ void SolveSubsetIntoBlock(const FProblem& FullProblem, const TArray<int32>& Subs
             SubWire.To = *LocalTo;
             SubProblem.Links.Add(SubWire);
             LocalToGlobalLink.Add(LinkIdx);
+        }
+    }
+    // A parent frame may contain several disconnected events outside its child
+    // frames. Finish each event's shared data before packing the next one.
+    if (Params.bRouteLongDataEdges && SubsetIndices.Num() > 1)
+    {
+        TArray<TArray<int32>> Neighbors;
+        Neighbors.SetNum(SubsetIndices.Num());
+        for (const FLink& Link : SubProblem.Links)
+        {
+            Neighbors[Link.From].Add(Link.To);
+            Neighbors[Link.To].Add(Link.From);
+        }
+        TArray<int32> Labels;
+        Labels.Init(INDEX_NONE, SubsetIndices.Num());
+        TArray<TArray<int32>> Parts;
+        for (int32 I = 0; I < Labels.Num(); ++I)
+        {
+            if (Labels[I] != INDEX_NONE) { continue; }
+            const int32 Label = Parts.AddDefaulted();
+            TArray<int32> Stack;
+            Stack.Add(I);
+            Labels[I] = Label;
+            while (!Stack.IsEmpty())
+            {
+                const int32 At = Stack.Pop(EAllowShrinking::No);
+                for (int32 Adj : Neighbors[At])
+                {
+                    if (Labels[Adj] != INDEX_NONE) { continue; }
+                    Labels[Adj] = Label;
+                    Stack.Add(Adj);
+                }
+            }
+        }
+        // Bound repeated scans of the full link table for graphs with many loose nodes.
+        if (Parts.Num() > 1 && Parts.Num() <= 32)
+        {
+            for (int32 I = 0; I < Labels.Num(); ++I) { Parts[Labels[I]].Add(SubsetIndices[I]); }
+            double Cursor = 0.0;
+            for (const TArray<int32>& Part : Parts)
+            {
+                FPartitionedBlock Component;
+                SolveSubsetIntoBlock(FullProblem, Part, Params, Component);
+                const FVector2D Offset(0, Cursor);
+                OutBlock.NodeIndices.Append(Component.NodeIndices);
+                for (const FVector2D& Point : Component.LocalPos) { OutBlock.LocalPos.Add(Point + Offset); }
+                for (FRowBreak Route : Component.LocalBreaks)
+                {
+                    Route.A += Offset;
+                    Route.B += Offset;
+                    OutBlock.LocalBreaks.Add(Route);
+                }
+                OutBlock.Bounds += Component.Bounds.ShiftBy(Offset);
+                Cursor = OutBlock.Bounds.Max.Y + Params.RegionGap;
+            }
+            return;
         }
     }
     FParams SubParams = Params;
@@ -1299,7 +1356,24 @@ float LayoutNodes(UEdGraph* Graph, const TArray<UEdGraphNode*>& Free, const FVec
                 const bool bDelegate = !bExec &&
                     (Outputs[PinAt]->PinType.PinCategory == UEdGraphSchema_K2::PC_Delegate ||
                      Outputs[PinAt]->PinType.PinCategory == UEdGraphSchema_K2::PC_MCDelegate);
-                for (UEdGraphPin* Linked : Outputs[PinAt]->LinkedTo)
+                // Recreating auto knots changes LinkedTo order. Keep data fan-out stable without
+                // touching the graph's execution order or pin arrays.
+                TArray<UEdGraphPin*> Targets;
+                for (UEdGraphPin* Target : Outputs[PinAt]->LinkedTo)
+                {
+                    if (Target && Index.Contains(Target->GetOwningNode())) { Targets.Add(Target); }
+                }
+                if (!bExec && !bDelegate)
+                {
+                    Targets.Sort([&](const UEdGraphPin& A, const UEdGraphPin& B)
+                    {
+                        const int32 Left = Index.FindChecked(A.GetOwningNode());
+                        const int32 Right = Index.FindChecked(B.GetOwningNode());
+                        if (Left != Right) { return Left < Right; }
+                        return A.PinName.LexicalLess(B.PinName);
+                    });
+                }
+                for (UEdGraphPin* Linked : Targets)
                 {
                     const int32* To = Linked ? Index.Find(Linked->GetOwningNode()) : nullptr;
                     // Links between two nodes that stay count too: they tell which nodes make one region.
@@ -1787,6 +1861,134 @@ float LayoutNodes(UEdGraph* Graph, const TArray<UEdGraphNode*>& Free, const FVec
             PlanReaders(ECopyKind::DuplicateNode, Source, 0, NAME_None, Readers, Keep, SourceShape, TargetPlan, /*bAllowFixedReaders=*/true);
         }
         if (GetterCopies.Num() > 0) { Solution = Solve(Problem, Params); }
+    }
+    // Check planned data knots against the assembled graph. A connection between
+    // two comment blocks was absent from both local solves.
+    if (!Solution.Breaks.IsEmpty() || (bUseCommentPartition && Params.bRouteLongDataEdges))
+    {
+        TArray<FBox2D> Obstacles;
+        for (int32 I = 0; I < Problem.Shapes.Num(); ++I)
+        {
+            const FShape& S = Problem.Shapes[I];
+            const FVector2D At = Solution.Pos[I].RoundToVector();
+            Obstacles.Emplace(At, At + FVector2D(S.Width, S.Height));
+        }
+        TArray<int32> Planned;
+        Planned.Init(INDEX_NONE, Problem.Links.Num());
+        TArray<FVector2D> Reserved;
+        for (int32 I = 0; I < Solution.Breaks.Num(); ++I)
+        {
+            const FRowBreak& Br = Solution.Breaks[I];
+            Planned[Br.Link] = I;
+            Reserved.Add(Br.A);
+            if (!Br.bSingleKnot) { Reserved.Add(Br.B); }
+        }
+        TSet<int32> Removed;
+        const FVector2D Pin(16, 0);
+        const auto Available = [&](FVector2D P)
+        {
+            const FVector2D Margin(21, 17);
+            const FBox2D Box(P - Margin, P + Margin);
+            for (const auto& Other : Obstacles) { if (Box.Intersect(Other)) { return false; } }
+            for (const auto& Q : Reserved)
+            {
+                if (FMath::Abs(P.X-Q.X) < 38 && FMath::Abs(P.Y-Q.Y) < 30) { return false; }
+            }
+            return true;
+        };
+        int32 SearchBudget = 64;
+        for (int32 E = 0; E < Problem.Links.Num(); ++E)
+        {
+            const FLink& L = Problem.Links[E];
+            if (L.bExec || L.bDelegate) { continue; }
+            const int32 IndexOfPlan = Planned[E];
+            const bool bHasPlan = IndexOfPlan != INDEX_NONE;
+            if (!bHasPlan && !(bUseCommentPartition && Params.bRouteLongDataEdges)) { continue; }
+            const FShape& Src = Problem.Shapes[L.From];
+            const FShape& Dst = Problem.Shapes[L.To];
+            if (!Src.DataOut.IsValidIndex(L.FromPin) || !Dst.DataIn.IsValidIndex(L.ToPin)) { continue; }
+            const FVector2D Start = Obstacles[L.From].Min + FVector2D(Src.Width, Src.DataOut[L.FromPin]);
+            const FVector2D End = Obstacles[L.To].Min + FVector2D(0, Dst.DataIn[L.ToPin]);
+            const auto Hits = [&](FVector2D A, FVector2D B)
+            {
+                const McpWireGeometry::FWire Wire(A, B);
+                int32 Total = 0;
+                for (int32 J = 0; J < Obstacles.Num(); ++J)
+                {
+                    if ((J == L.From && A == Start) || (J == L.To && B == End)) { continue; }
+                    if (Wire.Crosses(Obstacles[J])) { ++Total; }
+                }
+                return Total;
+            };
+            int32 Best = Hits(Start, End);
+            if (!Best)
+            {
+                if (bHasPlan) { Removed.Add(E); }
+                continue;
+            }
+            int32 Points = 0;
+            double Length = TNumericLimits<double>::Max();
+            FRowBreak Pick;
+            const auto Try = [&](FVector2D A, FVector2D B)
+            {
+                const bool bSingle = A == B;
+                const int32 Num = bSingle ? 1 : 2;
+                const int32 Score = Hits(Start,A-Pin) + Hits(B+Pin,End) + (bSingle ? 0 : Hits(A+Pin,B-Pin));
+                const double Span = (Start-A).Size() + (A-B).Size() + (End-B).Size();
+                if (Score > Best || (Score == Best && (Num > Points || (Num == Points && Span >= Length)))) { return; }
+                Best = Score;
+                Points = Num;
+                Length = Span;
+                Pick = FRowBreak{E, A, B, bSingle};
+            };
+            if (bHasPlan)
+            {
+                const auto& Old = Solution.Breaks[IndexOfPlan];
+                const FVector2D A = Old.A.RoundToVector(), B = Old.B.RoundToVector();
+                Try(A,A);
+                if (!Old.bSingleKnot) { Try(B,B); Try(A,B); }
+            }
+            // Only search for a new detour if the old route still hits a node.
+            if (Best && bUseCommentPartition && Params.bRouteLongDataEdges && SearchBudget > 0)
+            {
+                --SearchBudget;
+                const FVector2D Mid = (Start+End)*0.5;
+                for (double D : {0., 48., -48., 96., -96., 160., -160., 240., -240., 360., -360., 480., -480., 640., -640.})
+                {
+                    for (const FVector2D& P : {FVector2D(Mid.X,Mid.Y+D), FVector2D(Mid.X+D,Mid.Y),
+                        FVector2D(Start.X+48,End.Y+D), FVector2D(End.X-48,Start.Y+D)})
+                    {
+                        if (Available(P)) { Try(P.RoundToVector(), P.RoundToVector()); }
+                    }
+                    if (!Best && Points == 1) { break; }
+                }
+                if (Best)
+                {
+                    for (double D : {0., 48., -48., 96., -96., 160., -160., 240., -240., 360., -360., 520., -520., 720., -720.})
+                    {
+                        for (double Gap : {36., 64., 112.})
+                        {
+                            const auto Pair = [&](FVector2D A, FVector2D B)
+                            {
+                                if ((A-B).Size() > 56 && Available(A) && Available(B)) { Try(A.RoundToVector(), B.RoundToVector()); }
+                            };
+                            Pair({Start.X+Gap,Mid.Y+D},{End.X-Gap,Mid.Y+D});
+                            Pair({Mid.X+D,Start.Y},{Mid.X+D,End.Y});
+                            Pair({Start.X+Gap,Start.Y+D},{End.X-Gap,End.Y+D});
+                            Pair({Start.X+Gap,Start.Y+D},{End.X-Gap,Start.Y+D});
+                            Pair({Start.X+Gap,End.Y+D},{End.X-Gap,End.Y+D});
+                        }
+                        if (!Best) { break; }
+                    }
+                }
+            }
+            if (Points == 0) { if (bHasPlan) { Removed.Add(E); } continue; }
+            if (bHasPlan) { Solution.Breaks[IndexOfPlan] = Pick; }
+            else { Solution.Breaks.Add(Pick); }
+            Reserved.Add(Pick.A);
+            if (!Pick.bSingleKnot) { Reserved.Add(Pick.B); }
+        }
+        Solution.Breaks.RemoveAll([&](const FRowBreak& Br) { return Removed.Contains(Br.Link); });
     }
     const auto RouteKey = [&](const FRowBreak& Break, bool bLast, const FVector2D& Centre)
     {

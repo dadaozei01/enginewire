@@ -181,6 +181,45 @@ bool FMcpGraphLayoutRegressionTest::RunTest(const FString& Parameters)
                  BeforeFingerprint == McpGraphLayoutDiag::BuildSemanticTopologyFingerprint(Graph));
     }
 
+    // A new input tree feeding a fixed pure reader must not stretch the first
+    // comment over later events, even when its original left edge is occupied.
+    {
+        UBlueprint* BP = MakeTestBlueprint(TEXT("LayoutLocalInputs"));
+        UEdGraph* Graph = BP->UbergraphPages[0];
+        auto* Reader = MakePureAddInt(Graph, 200, 1300);
+        auto* Host = MakeCommentBox(Graph, TEXT("Local"), -100, 1100, 640, 500);
+        auto* Foreign = MakeCustomEvent(Graph, TEXT("KeepThisEvent"), 0, 1900);
+        auto* Other = MakeCommentBox(Graph, TEXT("Other"), -100, 1800, 1400, 420);
+        MakeCommentBox(Graph, TEXT("Lower"), -100, 2600, 1500, 400);
+        auto* A = MakePureAddInt(Graph, 6000, 0);
+        auto* B = MakePureAddInt(Graph, 6500, 0);
+        auto* Sum = MakePureAddInt(Graph, 7000, 0);
+        A->GetReturnValuePin()->MakeLinkTo(Sum->FindPinChecked(TEXT("A")));
+        B->GetReturnValuePin()->MakeLinkTo(Sum->FindPinChecked(TEXT("B")));
+        Sum->GetReturnValuePin()->MakeLinkTo(Reader->FindPinChecked(TEXT("B")));
+        McpBlueprintGraphHandlers::GraphBatch::FBatchState State;
+        for (auto* Node : {A, B, Sum})
+        {
+            State.AutoPlacedGuids.Add(Node->NodeGuid.ToString());
+        }
+        State.ExistingGuids.Add(Reader->NodeGuid.ToString());
+        auto& Change = State.LinkChanges.AddDefaulted_GetRef();
+        Change.FromGuid = Sum->NodeGuid.ToString();
+        Change.ToGuid = Reader->NodeGuid.ToString();
+        TSharedPtr<FJsonObject> Result;
+        McpBlueprintGraphHandlers::GraphBatch::LayoutAutoPlacedNodes(BP, State, &Result);
+        const auto Groups = McpGraphLayoutDiag::CollectCommentGroups(Graph, McpGraphLayoutDiag::MeasureNodeBoxes(Graph));
+        for (auto* Node : {A, B, Sum, Reader})
+        {
+            TestTrue(TEXT("New calculation stays in the reader's comment"),
+                     McpGraphLayoutDiag::FindPrimaryOwnerComment(Node, Groups) == Host);
+        }
+        TestTrue(TEXT("Foreign event stays in its own region"),
+                 McpGraphLayoutDiag::FindPrimaryOwnerComment(Foreign, Groups) == Other);
+        TestTrue(TEXT("Host cannot extend into next event"), Host->NodePosY + Host->NodeHeight < Other->NodePosY);
+        TestTrue(TEXT("Fixed reader stays put"), Reader->NodePosX == 200 && Reader->NodePosY == 1300);
+    }
+
     // 2. EW-007 (Formation 3-Comment-Box Batch Rewire fixture):
     //    Rewiring a new batch node into an existing multi-entry merge inside a separate comment box
     //    must keep the merge node, its downstream nodes, and all 3 existing comment boxes completely stationary.

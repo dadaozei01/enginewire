@@ -1303,6 +1303,36 @@ int32 SyncAndRefitComments(const TArray<FCommentGroup>& Groups,
             }
         }
 
+        // A union with a displaced input must never adopt unrelated logic. Check
+        // membership against the pre-edit snapshot, before the expanded box can
+        // become the next edit's source of truth. Allow nested members to grow.
+        if (!bAllowShrinkOnFullReflow && MovedMembers < Group.Members.Num())
+        {
+            TSet<const UEdGraphNode*> Allowed;
+            for (const UEdGraphNode* Member : Group.Members) { Allowed.Add(Member); }
+            for (const FCommentGroup& Child : Groups)
+            {
+                if (Child.Comment != Group.Comment &&
+                    Group.OriginalBounds.IsInsideOrOn(Child.OriginalBounds.Min) &&
+                    Group.OriginalBounds.IsInsideOrOn(Child.OriginalBounds.Max))
+                {
+                    for (const UEdGraphNode* Member : Child.Members) { Allowed.Add(Member); }
+                }
+            }
+            bool bCapturesForeignNode = false;
+            for (const auto& Entry : NewBoxes)
+            {
+                if (Allowed.Contains(Entry.Key) || IsAutoLayoutKnot(Entry.Key)) { continue; }
+                const FVector2D Center = Entry.Value.GetCenter();
+                if (TargetBounds.IsInsideOrOn(Center) && !Group.OriginalBounds.IsInsideOrOn(Center))
+                {
+                    bCapturesForeignNode = true;
+                    break;
+                }
+            }
+            if (bCapturesForeignNode) { continue; }
+        }
+
         const int32 NewX = FMath::RoundToInt(TargetBounds.Min.X);
         const int32 NewY = FMath::RoundToInt(TargetBounds.Min.Y);
         const int32 NewW = FMath::Max(64, FMath::RoundToInt(TargetBounds.Max.X - TargetBounds.Min.X));

@@ -296,6 +296,9 @@ public:
             {
                 continue;
             }
+            // Locked readers must use PlaceValue's local obstacle search below.
+            // Placing the entire feed at the reader first can push it past every event.
+            if (!K.bAllowMovingExisting && !IsFree(Node)) { continue; }
             FPart Inputs;
             Feeds(Node, FVector2D::ZeroVector, Inputs);
             if (Inputs.Nodes.Num() > 0)
@@ -404,6 +407,7 @@ public:
         }
         if (K.bRouteLongDataEdges || bHasReevalDataLinks)
         {
+            ClearDirectInputs();
             RouteLongDataEdges();
         }
         return FSolution{Pos, Breaks};
@@ -1898,6 +1902,7 @@ private:
             }
             return PureInputs;
         };
+        float SharedApproachWidth = 0.0f;
         const auto ShouldBreakRow = [&](const int32 BreakCandidate, const float CandidateRight) -> bool
         {
             if (Row.Num() == 0)
@@ -1905,7 +1910,12 @@ private:
                 return false;
             }
             const float EffectiveGrace = FMath::Min(K.RowBreakTailGrace, K.MaxRowWidth * 0.30f);
-            const float FinishGrace = FMath::Min(K.RowBreakTailGrace * 1.35f, K.MaxRowWidth * 0.40f);
+            // A shared input corridor consumes width without adding logic. Count a
+            // bounded amount toward finishing the current chain, so a short tail
+            // does not force a return wire across every branch in the row.
+            const float CorridorGrace = K.MaxRowWidth >= FParams().MaxRowWidth
+                ? FMath::Min(SharedApproachWidth, K.RowBreakTailGrace) : 0.0f;
+            const float FinishGrace = FMath::Min(K.RowBreakTailGrace * 1.35f, K.MaxRowWidth * 0.40f) + CorridorGrace;
             const float SoftWindowStart = K.MaxRowWidth * 0.82f;
             if (CandidateRight < SoftWindowStart)
             {
@@ -2012,6 +2022,19 @@ private:
             for (int32 Index = 0; Index < Data.Nodes.Num(); ++Index)
             {
                 const FBox2D Box = BoxAt(Data.Nodes[Index], FVector2D(Data.At[Index].X, Top + DataDown + Data.At[Index].Y));
+                // Leave a vertical approach beside the reader, clear of the preceding
+                // branch's alternate execution path and its nodes below the row.
+                if (K.bRouteLongDataEdges && !Row.IsEmpty() &&
+                    In[Data.Nodes[Index]].ContainsByPredicate([this](int32 Link)
+                    {
+                        const FLink& Feed = P.Links[Link];
+                        return !Feed.bExec && !Feed.bDelegate && SharedPure[Feed.From];
+                    }))
+                {
+                    const float BeforeApproach = X;
+                    X = FMath::Max(X, static_cast<float>(PrevRight + K.DataGap + 64.0 - Box.Min.X));
+                    SharedApproachWidth += X - BeforeApproach;
+                }
                 for (const FBox2D& Other : Local)
                 {
                     if (Box.Min.Y < Other.Max.Y + K.InputGap && Other.Min.Y < Box.Max.Y + K.InputGap)
@@ -2263,6 +2286,27 @@ private:
                     {
                         bHasEarlierDeferredMerge = true;
                         break;
+                    }
+                }
+                // A long primary wire can span an empty slot before its target.
+                // Keep a side branch out of that slot when it covers the wire.
+                if (!bHasEarlierDeferredMerge && K.bRouteLongDataEdges)
+                {
+                    for (int32 OutLink : Out[From.From])
+                    {
+                        const FLink& Main = P.Links[OutLink];
+                        if (!Main.bExec || Main.FromPin >= From.FromPin || !IsPlaced(Main.To) ||
+                            !Source.ExecOut.IsValidIndex(Main.FromPin)) { continue; }
+                        const double MainY = Pos[From.From].Y + Source.ExecOut[Main.FromPin];
+                        if (FMath::Abs(MainY - Pos[Main.To].Y - ExecLine(P.Shapes[Main.To])) > 1.0) { continue; }
+                        for (int32 I = 0; I < Part.Nodes.Num(); ++I)
+                        {
+                            const FBox2D Box = BoxAt(Part.Nodes[I], Want + Part.At[I]);
+                            if (Box.Min.X < Pos[Main.To].X && Box.Min.Y <= MainY && Box.Max.Y >= MainY)
+                            {
+                                Want.Y += MainY + K.NodePad - Box.Min.Y;
+                            }
+                        }
                     }
                 }
                 if (bHasEarlierDeferredMerge)
@@ -2596,6 +2640,49 @@ private:
             Part.Add(Node, FVector2D::ZeroVector);
             Feeds(Node, FVector2D::ZeroVector, Part);
             double WantY = MedianY;
+            // Wide fan-outs get a common horizontal lane below their readers. Keep
+            // independent event rows separate and leave short local expressions alone.
+            if (K.bRouteLongDataEdges && ConsumerXY.Num() >= 3)
+            {
+                double Right = MinConsumerX;
+                double Bottom = MedianY;
+                for (const auto& Reader : ConsumerXY) { Right = FMath::Max(Right, Reader.Key); }
+                if (Right - MinConsumerX > 900.0)
+                {
+                    for (int32 I = 0; I < Count; ++I)
+                    {
+                        if (I != Node && IsPlaced(I) && Region[I] == Region[Node] &&
+                            Pos[I].X + Width(I) >= MinConsumerX && Pos[I].X <= Right)
+                        {
+                            Bottom = FMath::Max(Bottom, Pos[I].Y + P.Shapes[I].Height);
+                        }
+                    }
+                    // Align sibling expressions sharing a producer on the left of
+                    // their earliest common reader. Respect execution dependencies.
+                    if (TransitiveExecProducers[Node].IsEmpty())
+                    {
+                        for (int32 Input : In[Node])
+                        {
+                            const int32 Source = P.Links[Input].From;
+                            if (!SharedPure[Source]) { continue; }
+                            for (int32 Output : Out[Source])
+                            {
+                                const int32 Peer = P.Links[Output].To;
+                                if (!SharedPure[Peer] || Region[Peer] != Region[Node]) { continue; }
+                                for (int32 Edge : Out[Peer])
+                                {
+                                    const FLink& Read = P.Links[Edge];
+                                    if (!Read.bExec && !Read.bDelegate && IsPlaced(Read.To))
+                                    {
+                                        WantX = FMath::Min(WantX, Pos[Read.To].X - K.DataGap - Width(Node));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    WantY = Bottom + K.NodePad;
+                }
+            }
             for (int32 Pass = 0; Pass < 8 && Breaks.Num() > 0; ++Pass)
             {
                 bool bHitBreak = false;
@@ -2651,17 +2738,49 @@ private:
         if (bBeside)
         {
             const int32 InRegion = Region[Part.Nodes[0]];
-            const float NoSweep = TNumericLimits<float>::Max();
-            if (NeedDown(Part, Want, InRegion, NoSweep) > 0.0f)
+            // A region's bounding rectangle includes empty space between unrelated
+            // comment boxes. Check the actual locked obstacles for a local input tree.
+            TArray<McpWireGeometry::FWire> FixedExecWires;
+            if (!K.bAllowMovingExisting)
             {
-                const FBox2D PartExtent = Bounds(P, Part);
-                const double ColStep = FMath::Max(160.0, static_cast<double>(PartExtent.Max.X - PartExtent.Min.X) * 0.55 + K.DataGap);
-                const double YStep = FMath::Max(32.0, static_cast<double>(K.InputGap) + 8.0);
+                for (const FLink& Edge : P.Links)
+                {
+                    if (!Edge.bExec || IsFree(Edge.From) || IsFree(Edge.To)) { continue; }
+                    const FShape& Source = P.Shapes[Edge.From];
+                    if (!Source.ExecOut.IsValidIndex(Edge.FromPin)) { continue; }
+                    FixedExecWires.Emplace(Pos[Edge.From] + FVector2D(Source.Width, Source.ExecOut[Edge.FromPin]),
+                                           Pos[Edge.To] + FVector2D(0, ExecLine(P.Shapes[Edge.To])));
+                }
+            }
+            const auto Fits = [&](const FVector2D& At)
+            {
+                for (int32 I = 0; I < Part.Nodes.Num(); ++I)
+                {
+                    const FBox2D Box = BoxAt(Part.Nodes[I], At + Part.At[I]).ExpandBy(K.NodePad);
+                    for (const McpWireGeometry::FWire& Wire : FixedExecWires)
+                    {
+                        if (Wire.Crosses(Box)) { return false; }
+                    }
+                    for (const FBox2D& Fixed : PlacedBox)
+                    {
+                        if (Cross(Box, Fixed)) { return false; }
+                    }
+                    for (const FBox2D& Obstacle : ObstacleAt)
+                    {
+                        if (Obstacle.bIsValid && Cross(Box, Obstacle)) { return false; }
+                    }
+                }
+                return true;
+            };
+            {
+                const double ColStep = FMath::Max(48.0, static_cast<double>(K.DataGap));
+                const double YStep = 32.0;
                 bool bFoundLocal = false;
                 double BestCost = TNumericLimits<double>::Max();
                 FVector2D BestAt = Want;
-                for (int32 Col = 0; Col <= 4; ++Col)
+                for (int32 Col = 0; Col <= 32; ++Col)
                 {
+                    if (Col * ColStep >= BestCost) { break; }
                     const double CandX = Want.X - Col * ColStep;
                     for (int32 RowStep = 0; RowStep <= 12; ++RowStep)
                     {
@@ -2675,11 +2794,11 @@ private:
                                 continue;
                             }
                             const FVector2D Cand(CandX, Want.Y + DeltaY);
-                            if (NeedDown(Part, Cand, InRegion, NoSweep) <= 0.0f)
+                            if (Fits(Cand))
                             {
                                 // Prefer staying close to Want; slight preference for below over above, and closer columns.
                                 const double UpPenalty = (DeltaY < 0.0) ? 32.0 : 0.0;
-                                const double Cost = FMath::Abs(Cand.X - Want.X) * 1.15 + FMath::Abs(DeltaY) + UpPenalty;
+                                const double Cost = FMath::Abs(Cand.X - Want.X) + 2.25 * FMath::Abs(DeltaY) + UpPenalty;
                                 if (Cost < BestCost)
                                 {
                                     BestCost = Cost;
@@ -2978,8 +3097,180 @@ private:
         }
     }
 
-    // Routes obstructed, backward, or very long data wires by comparing direct (0-knot), 1-knot, and 2-knot
-    // candidates under a unified spline-aware cost function. Short/nearby unobstructed forward wires always stay direct.
+    // Before adding knots, try small local moves of pure nodes. Compare only
+    // incident splines and wires that the moved box can obstruct.
+    void ClearDirectInputs()
+    {
+        if (!K.bRouteLongDataEdges || Count > 512 ||
+            P.Links.Num() > 1024) { return; }
+        for (int32 I = 0; I < Count; ++I) { if (!IsPlaced(I)) { return; } }
+        const auto Start = [&](const FLink& L)
+        {
+            const FShape& S = P.Shapes[L.From];
+            const auto& Pins = L.bExec ? S.ExecOut : S.DataOut;
+            return Pos[L.From] + FVector2D(S.Width, Pins.IsValidIndex(L.FromPin) ? Pins[L.FromPin] : ExecLine(S));
+        };
+        const auto End = [&](const FLink& L)
+        {
+            const FShape& S = P.Shapes[L.To];
+            return Pos[L.To] + FVector2D(0, !L.bExec && S.DataIn.IsValidIndex(L.ToPin) ? S.DataIn[L.ToPin] : ExecLine(S));
+        };
+        TArray<McpWireGeometry::FWire> Wires;
+        TArray<FBox2D> Boxes;
+        for (int32 I = 0; I < Count; ++I) { Boxes.Add(BoxAt(I, Pos[I])); }
+        for (const FLink& L : P.Links) { Wires.Emplace(Start(L), End(L)); }
+        TSet<int32> Routed;
+        TArray<McpWireGeometry::FWire> Protected;
+        TArray<FBox2D> Corners;
+        const FVector2D Half(16, 12), Pin(16, 0);
+        for (const FRowBreak& Br : Breaks)
+        {
+            if (!P.Links.IsValidIndex(Br.Link)) { return; }
+            const FLink& L = P.Links[Br.Link];
+            Routed.Add(Br.Link);
+            Corners.Emplace(Br.A - Half, Br.A + Half);
+            Protected.Emplace(Start(L), Br.A - Pin);
+            if (!Br.bSingleKnot)
+            {
+                Corners.Emplace(Br.B - Half, Br.B + Half);
+                Protected.Emplace(Br.A + Pin, Br.B - Pin);
+            }
+            Protected.Emplace((Br.bSingleKnot ? Br.A : Br.B) + Pin, End(L));
+        }
+        TArray<int32> Candidates;
+        for (int32 E = 0; E < P.Links.Num(); ++E)
+        {
+            if (Routed.Contains(E)) { continue; }
+            const FLink& L = P.Links[E];
+            for (int32 I = 0; I < Count; ++I)
+            {
+                if (I == L.From || I == L.To || !Wires[E].Crosses(Boxes[I])) { continue; }
+                Candidates.AddUnique(I);
+                if (!L.bExec) { Candidates.AddUnique(L.From); Candidates.AddUnique(L.To); }
+            }
+        }
+        // Move only unlocked pure nodes. A single fixed reader must not disable
+        // the local search for every other input in an incremental edit.
+        const auto Movable = [&](int32 N)
+        {
+            return IsFree(N) && IsPlaced(N) && !IsExecShape(P.Shapes[N]) &&
+                   In[N].Num() + Out[N].Num() <= 32;
+        };
+        TArray<int32> Fanout;
+        Fanout.Init(0, P.Links.Num());
+        for (int32 E = 0; E < P.Links.Num(); ++E)
+        {
+            const FLink& L = P.Links[E];
+            for (int32 Other : Out[L.From])
+            {
+                const FLink& Peer = P.Links[Other];
+                if (!Peer.bExec && !Peer.bDelegate && Peer.FromPin == L.FromPin) { ++Fanout[E]; }
+            }
+        }
+        const auto Weight = [&](int32 E)
+        {
+            return P.Links[E].bExec ? 1000000 : (Fanout[E] <= 2 ? 3 : 2);
+        };
+        const auto Search = [&](int32 N, int32 Partner)
+        {
+            const bool bPair = Partner != INDEX_NONE;
+            const auto Moving = [&](int32 I) { return I == N || I == Partner; };
+            const auto Cost = [&](const FVector2D& Delta)
+            {
+                const bool bCurrent = Delta.IsZero();
+                int32 Score = 0;
+                for (int32 M : {N, Partner})
+                {
+                    if (M == INDEX_NONE) { continue; }
+                    const FBox2D Box = Boxes[M].ShiftBy(Delta);
+                    if (!bCurrent)
+                    {
+                        const FBox2D Padded = Box.ExpandBy(K.NodePad);
+                        for (int32 I = 0; I < Count; ++I)
+                        {
+                            if (!Moving(I) && Cross(Padded, Boxes[I])) { return MAX_int32; }
+                        }
+                        for (const FBox2D& Other : ObstacleAt)
+                        {
+                            if (Other.bIsValid && Cross(Padded, Other)) { return MAX_int32; }
+                        }
+                        for (const FBox2D& Corner : Corners) { if (Cross(Padded, Corner)) { return MAX_int32; } }
+                        for (const auto& Segment : Protected) { if (Segment.Crosses(Box)) { return MAX_int32; } }
+                    }
+                }
+                for (int32 E = 0; E < P.Links.Num(); ++E)
+                {
+                    const FLink& L = P.Links[E];
+                    const bool bFrom = Moving(L.From), bTo = Moving(L.To);
+                    if (!bFrom && !bTo)
+                    {
+                        if (Routed.Contains(E)) { continue; }
+                        if (Wires[E].Crosses(Boxes[N].ShiftBy(Delta)) ||
+                            (bPair && Wires[E].Crosses(Boxes[Partner].ShiftBy(Delta)))) { Score += Weight(E); }
+                        continue;
+                    }
+                    if (Routed.Contains(E) || L.bDelegate) { return MAX_int32; }
+                    const FVector2D A = Start(L), B = End(L);
+                    const FVector2D NewA = bFrom ? A + Delta : A;
+                    const FVector2D NewB = bTo ? B + Delta : B;
+                    if (NewA.X - NewB.X > FMath::Max(-16.0, A.X - B.X)) { return MAX_int32; }
+                    const McpWireGeometry::FWire Wire(NewA, NewB);
+                    for (int32 I = 0; I < Count; ++I)
+                    {
+                        if (I == L.From || I == L.To) { continue; }
+                        if (Wire.Crosses(Moving(I) ? Boxes[I].ShiftBy(Delta) : Boxes[I]))
+                        {
+                            Score += Weight(E);
+                            break;
+                        }
+                    }
+                }
+                return Score;
+            };
+            int32 Best = Cost(FVector2D::ZeroVector);
+            if (Best == 0 || Best == MAX_int32) { return; }
+            FVector2D Pick = FVector2D::ZeroVector;
+            for (double D : {24., 48., 80., 120., 160., 224., 288.})
+            {
+                if (!K.bAllowMovingExisting && D > 120.) { break; }
+                for (const FVector2D& Offset : {FVector2D(-D,0), FVector2D(D,0), FVector2D(0,D), FVector2D(0,-D),
+                    FVector2D(-D,-D), FVector2D(D,-D), FVector2D(-D,D), FVector2D(D,D)})
+                {
+                    const int32 Score = Cost(Offset);
+                    if (Score < Best) { Best = Score; Pick = Offset; }
+                    if (Best == 0) { break; }
+                }
+                if (Best == 0) { break; }
+            }
+            if (Pick.IsZero()) { return; }
+            for (int32 M : {N, Partner})
+            {
+                if (M == INDEX_NONE) { continue; }
+                Pos[M] += Pick;
+                Boxes[M] = BoxAt(M, Pos[M]);
+            }
+            for (int32 E = 0; E < P.Links.Num(); ++E)
+            {
+                const FLink& L = P.Links[E];
+                if (Moving(L.From) || Moving(L.To)) { Wires[E] = McpWireGeometry::FWire(Start(L), End(L)); }
+            }
+        };
+        for (int32 N : Candidates) { if (Movable(N)) { Search(N, INDEX_NONE); } }
+        // A private expression and its reader can slide together even when neither
+        // has sufficient clearance to move alone.
+        for (int32 N : Candidates)
+        {
+            if (!Movable(N) || Out[N].Num() != 1) { continue; }
+            const int32 Reader = P.Links[Out[N][0]].To;
+            if (Reader != N && Movable(Reader)) { Search(N, Reader); }
+        }
+        for (int32 I = Candidates.Num() - 1; I >= 0; --I)
+        {
+            if (Movable(Candidates[I])) { Search(Candidates[I], INDEX_NONE); }
+        }
+    }
+
+    // Compare bypasses only for data splines that actually hit another node.
     void RouteLongDataEdges()
     {
         TSet<int32> AlreadyRouted;
@@ -3061,9 +3352,7 @@ private:
             int32 Link = INDEX_NONE;
             FVector2D FromPt = FVector2D::ZeroVector;
             FVector2D ToPt = FVector2D::ZeroVector;
-            double Length = 0.0;
             int32 DirectCrossings = 0;
-            bool bBackward = false;
         };
         TMap<uint64, TArray<FDataEdgeCandidate>> BySourcePin;
         for (int32 Link = 0; Link < P.Links.Num(); ++Link)
@@ -3086,12 +3375,11 @@ private:
             }
             const FVector2D FromPt(Pos[Each.From].X + FromShape.Width, Pos[Each.From].Y + FromShape.DataOut[Each.FromPin]);
             const FVector2D ToPt(Pos[Each.To].X, Pos[Each.To].Y + ToShape.DataIn[Each.ToPin]);
-            const double Length = (ToPt - FromPt).Size();
-            const bool bBackward = FromPt.X - ToPt.X > 64.0;
             const int32 DirectCrossings = CountSplineNodeCrossings(FromPt, ToPt, Each.From, Each.To);
-            if (!bBackward && Length <= 600.0 && DirectCrossings == 0) { continue; }
+            // Keep clear splines direct, even on steep, shared and previously routed links.
+            if (DirectCrossings == 0) { continue; }
             const uint64 Key = (static_cast<uint64>(static_cast<uint32>(Each.From)) << 32) | static_cast<uint32>(Each.FromPin);
-            BySourcePin.FindOrAdd(Key).Add({Link, FromPt, ToPt, Length, DirectCrossings, bBackward});
+            BySourcePin.FindOrAdd(Key).Add({Link, FromPt, ToPt, DirectCrossings});
         }
 
         auto PointsClearOfEachOther = [](const FVector2D& A, const FVector2D& B) -> bool
@@ -3126,8 +3414,10 @@ private:
                 {
                     OvershootY += (Pt.Y - MaxY);
                 }
-                TotalCrossings += CountSplineNodeCrossings(Prev, Pt, IgnoreA, IgnoreB);
-                Prev = Pt;
+                // Use the same input/output anchors as the 32-unit reroute node.
+                const FVector2D Center(FMath::RoundToInt(Pt.X), FMath::RoundToInt(Pt.Y));
+                TotalCrossings += CountSplineNodeCrossings(Prev, Center - FVector2D(16, 0), IgnoreA, IgnoreB);
+                Prev = Center + FVector2D(16, 0);
             }
             PathLen += (ToPt - Prev).Size();
             if (ToPt.X < Prev.X)
@@ -3142,7 +3432,7 @@ private:
 
             const double KnotPenalty = Knots.Num() == 0
                 ? 0.0
-                : (bReusesSharedTrunk ? 160.0 : 260.0) * static_cast<double>(Knots.Num());
+                : (bReusesSharedTrunk ? 360.0 : 480.0) * static_cast<double>(Knots.Num());
             return static_cast<double>(TotalCrossings) * 2000.0 +
                    BacktrackX * 2.0 +
                    OvershootY * 3.0 +
@@ -3159,7 +3449,9 @@ private:
             TArray<FDataEdgeCandidate>& Edges = BySourcePin[Key];
             Edges.Sort([](const FDataEdgeCandidate& A, const FDataEdgeCandidate& B)
             {
-                return A.ToPt.Y < B.ToPt.Y;
+                if (A.ToPt.Y != B.ToPt.Y) { return A.ToPt.Y < B.ToPt.Y; }
+                if (A.ToPt.X != B.ToPt.X) { return A.ToPt.X < B.ToPt.X; }
+                return A.Link < B.Link;
             });
 
             // Pick a shared trunk X near the source output for forward multi-consumer fanout.
@@ -3185,17 +3477,6 @@ private:
             for (const FDataEdgeCandidate& Cand : Edges)
             {
                 const FLink& Each = P.Links[Cand.Link];
-                const double AbsDY = FMath::Abs(Cand.ToPt.Y - Cand.FromPt.Y);
-                const bool bSteepVerticalFanout = Out[Each.From].Num() >= 3 &&
-                    AbsDY >= 480.0 && AbsDY > FMath::Max(1.0, Cand.ToPt.X - Cand.FromPt.X) * 2.5;
-                // Unobstructed single/dual-consumer forward wires ALWAYS stay 0-knot direct (case 01: no steep-jump S-curves).
-                // Only steep vertical legs of 3+ consumer fanouts may use a tidy 2-knot vertical bus (never 1-knot).
-                const bool bAllowFanoutBusOnly = (!Cand.bBackward && Cand.DirectCrossings == 0 && bSteepVerticalFanout);
-                if (!Cand.bBackward && Cand.DirectCrossings == 0 && !bAllowFanoutBusOnly)
-                {
-                    continue;
-                }
-
                 const double DirectScore = ScoreRoute(Cand.FromPt, Cand.ToPt, {}, Each.From, Each.To, false);
                 struct FBestCandidate
                 {
@@ -3249,7 +3530,6 @@ private:
                     const double MidX = (Cand.FromPt.X + Cand.ToPt.X) * 0.5;
                     const double MidY = (Cand.FromPt.Y + Cand.ToPt.Y) * 0.5;
                     // 1-knot elbow candidates are ONLY evaluated when the direct wire actually crosses a node (case 01).
-                    if (Cand.DirectCrossings > 0)
                     {
                         const double Gap = FMath::Max(36.0, static_cast<double>(K.DataGap) * 0.75);
                         if (Cand.ToPt.X - Cand.FromPt.X >= Gap * 2.0)
@@ -3274,8 +3554,7 @@ private:
                         }
                     }
 
-                    // 2-knot vertical drop before consumer / mid-gap (for occluded wires or steep 3+ fanout legs).
-                    if (Cand.DirectCrossings > 0 || bAllowFanoutBusOnly)
+                    // 2-knot vertical drop before consumer / mid-gap.
                     {
                         const double PreferX = Cand.ToPt.X - FMath::Max(32.0f, K.DataGap * 0.75f);
                         TArray<double, TInlineAllocator<8>> TryBusXs;
@@ -3293,7 +3572,6 @@ private:
                     }
 
                     // 2-knot upper/lower horizontal corridor when intervening nodes block direct path.
-                    if (Cand.DirectCrossings > 0)
                     {
                         const double ExitX = Cand.FromPt.X + 36.0 + (BusLaneIndex % 4) * 28.0;
                         const double EnterX = Cand.ToPt.X - 36.0;
@@ -3307,7 +3585,7 @@ private:
                         }
                     }
                 }
-                else if (Cand.bBackward || Cand.DirectCrossings > 0)
+                else
                 {
                     // Backward data wire: evaluate upper/lower horizontal corridors with FULL 3-leg obstacle checks.
                     const double ExitX = Cand.FromPt.X + 36.0 + (BusLaneIndex % 4) * 28.0;
@@ -3319,12 +3597,52 @@ private:
                     }
                 }
 
-                // Require a clear net improvement:
-                // - Backward wires or occluded forward wires: must strictly reduce crossings (or be backward) and beat DirectScore by 120.
-                // - Steep 3+ fanout vertical legs: allow a clean 2-knot vertical bus with 0 crossings.
-                const bool bCleanFanoutBus = bAllowFanoutBusOnly && !Best.bSingleKnot && Best.Crossings == 0;
-                const bool bResolvesObstacle = (Cand.bBackward && Best.Crossings <= Cand.DirectCrossings) || Best.Crossings < Cand.DirectCrossings;
-                if (Best.bValid && (bCleanFanoutBus || (bResolvesObstacle && Best.Score + 120.0 < DirectScore)))
+                // Reserve a short entrance to the reader. A straight shared run with
+                // one tap is preferable to overlapping S-curves from the same pin.
+                if (Best.Crossings > 0)
+                {
+                    for (double Gap : {32.0, 52.0, 80.0, 112.0})
+                    {
+                        ConsiderSingle(FVector2D(Cand.ToPt.X - Gap, Cand.FromPt.Y));
+                        if (Best.Crossings == 0) { break; }
+                    }
+                }
+                if (Best.Crossings > 0 && bForward)
+                {
+                    // Fixed mid-point offsets miss narrow empty strips. Search actual
+                    // obstacle boundaries and vary both ends of the horizontal run.
+                    TArray<double> Lanes;
+                    for (const FObstacle& Obstacle : Obstacles)
+                    {
+                        if (Obstacle.Box.Min.X > Cand.ToPt.X) { break; }
+                        if (Obstacle.Box.Max.X < Cand.FromPt.X) { continue; }
+                        Lanes.AddUnique(Obstacle.Box.Max.Y + 32.0);
+                        Lanes.AddUnique(Obstacle.Box.Min.Y - 32.0);
+                    }
+                    const double Middle = (Cand.FromPt.Y + Cand.ToPt.Y) * 0.5;
+                    Lanes.Sort([Middle](double A, double B)
+                    {
+                        const double DA = FMath::Abs(A - Middle), DB = FMath::Abs(B - Middle);
+                        return DA == DB ? A < B : DA < DB;
+                    });
+                    for (int32 L = 0; L < FMath::Min(24, Lanes.Num()); ++L)
+                    {
+                        if (FMath::Abs(Lanes[L] - Middle) > 720.0) { break; }
+                        for (double Exit : {28.0, 64.0, 112.0})
+                        {
+                            for (double Entry : {28.0, 64.0, 112.0})
+                            {
+                                if (Cand.FromPt.X + Exit + Entry + 40.0 < Cand.ToPt.X)
+                                {
+                                    ConsiderPair({Cand.FromPt.X + Exit, Lanes[L]}, {Cand.ToPt.X - Entry, Lanes[L]}, false);
+                                }
+                            }
+                        }
+                        if (Best.Crossings == 0) { break; }
+                    }
+                }
+                // A bypass must remove a real obstruction and justify its extra knots.
+                if (Best.bValid && Best.Crossings < Cand.DirectCrossings && Best.Score + 120.0 < DirectScore)
                 {
                     FRowBreak Route;
                     Route.Link = Cand.Link;
