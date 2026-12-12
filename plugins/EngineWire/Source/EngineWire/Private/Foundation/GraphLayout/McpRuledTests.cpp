@@ -784,7 +784,7 @@ bool FMcpRuledTest::RunTest(const FString& Parameters)
         TestTrue(TEXT("long node-crossing forward data wire (>600) gets corridor reroute breaks"),
             RoutedOut.Breaks.Num() >= 1);
     }
-    // Short forward data wire (<=600) crossing a nearby node must stay direct without reroute knots.
+    // Short forward data wire (<=600) crossing a nearby node should bypass it.
     {
         FProblem ShortCross;
         ShortCross.Shapes = {
@@ -804,8 +804,11 @@ bool FMcpRuledTest::RunTest(const FString& Parameters)
         McpRuled::FParams RouteDataParams = Params;
         RouteDataParams.bRouteLongDataEdges = true;
         const FSolution RoutedOut = McpRuled::Solve(ShortCross, RouteDataParams);
-        TestEqual(TEXT("short forward data wire (<=600) stays direct without reroute knots"),
-            RoutedOut.Breaks.Num(), 0);
+        TestTrue(TEXT("blocked short wire gets a bypass"),
+            RoutedOut.Breaks.ContainsByPredicate([](const McpRuled::FRowBreak& R) { return R.Link == 2; }));
+        ShortCross.Links[2].To = 1;
+        ShortCross.Shapes[1].DataIn = {80.0f};
+        TestEqual(TEXT("clear short wire stays direct"), McpRuled::Solve(ShortCross, RouteDataParams).Breaks.Num(), 0);
     }
     // RowBreakTailGrace: a row that crosses MaxRowWidth with only a short 3-node tail (within 30% / 1800 grace)
     // must stay straight on the same row instead of wrapping a 3-node orphan back to X=0.

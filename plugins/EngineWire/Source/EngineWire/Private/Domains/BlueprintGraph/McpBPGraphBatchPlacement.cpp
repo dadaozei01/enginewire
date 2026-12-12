@@ -956,6 +956,7 @@ void LayoutAutoPlacedNodes(UBlueprint* Blueprint, const FBatchState& State,
         McpRuled::FParams Params;
         Params.bProtectExistingComments = true;
         Params.bRouteBackwardExecs = true;
+        Params.bRouteLongDataEdges = true;
         TArray<UEdGraphNode*> AddedNodes;
         TArray<UEdGraphNode*> UpdatedComments;
         FString Failure;

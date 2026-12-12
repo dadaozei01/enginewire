@@ -39,7 +39,7 @@ FVector2D FreeSpot(const UEdGraph* Graph, const TSet<UEdGraphNode*>& Ignore)
 // stay where they are, a made entry starts its own region clear of the others, and ignored nodes (old bodies about to
 // go, or other forms not yet laid out) are not in the way. Returns the lowest bottom edge of the form.
 float LayoutForm(UEdGraph* Graph, const TArray<UEdGraphNode*>& Nodes, const TSet<UEdGraphNode*>& Kept, const FVector2D& Spot,
-                 const TSet<UEdGraphNode*>& Ignore, bool bEntryMade, const McpRuled::FParams& Params = McpRuled::FParams())
+                 const TSet<UEdGraphNode*>& Ignore, bool bEntryMade, McpRuled::FParams Params = McpRuled::FParams())
 {
     TArray<UEdGraphNode*> Free;
     for (int32 At = bEntryMade ? 0 : 1; At < Nodes.Num(); ++At)
@@ -49,6 +49,7 @@ float LayoutForm(UEdGraph* Graph, const TArray<UEdGraphNode*>& Nodes, const TSet
             Free.Add(Nodes[At]);
         }
     }
+    Params.bRouteLongDataEdges = true;
     const float LaidBottom = McpRuled::LayoutNodes(Graph, Free, &Spot, nullptr, &Ignore, Params);
     float Width = 0.0f;
     float Height = 0.0f;
@@ -258,6 +259,167 @@ bool BuildForms(UBlueprint* Blueprint, const TArray<FSExpr>& Forms, const TArray
     // sibling forms' unplaced nodes blocking it. When writing fresh bodies onto existing entries (no kept chain nodes),
     // prefer a short slide past narrow untouched neighbors (like default ghost events) before pushing lower regions
     // down, so wide lower events never force a rewritten event body thousands of units below its entry.
+    // Release any Kept nodes whose execution order was inverted by the rewrite (e.g. moving a kept SET node from
+    // before a Branch to after the Branch merge, case 06): they keep their GUID and properties, but reflow to their
+    // new topological position instead of staying pinned on the left and causing backward exec loops.
+    TSet<UEdGraphNode*> ReleasedKept;
+    for (int32 At = 0; At < FormNodes.Num(); ++At)
+    {
+        if (Plan.Entries[At] == nullptr || FormNodes[At].Num() <= 1)
+        {
+            continue;
+        }
+        TSet<UEdGraphNode*> FormSet(FormNodes[At]);
+        UEdGraphNode* EntryNode = FormNodes[At][0];
+
+        // Compute the maximum anchored X (from Entry or any Kept exec predecessor) reaching each node
+        // along acyclic forward exec paths (skipping true goto/loop back-edges via ancestor tracking).
+        TMap<UEdGraphNode*, int32> MaxAnchorX;
+        TSet<UEdGraphNode*> OnStack;
+        TSet<UEdGraphNode*> InvertedKept;
+
+        TFunction<void(UEdGraphNode*, int32)> VisitExec = [&](UEdGraphNode* Cur, int32 UpstreamAnchorX)
+        {
+            if (!Cur || OnStack.Contains(Cur))
+            {
+                return;
+            }
+            const bool bIsAnchored = (Cur == EntryNode) || (Transpiler.Kept.Contains(Cur) && !InvertedKept.Contains(Cur));
+            int32 EffectiveAnchorX = UpstreamAnchorX;
+            if (Cur != EntryNode && Transpiler.Kept.Contains(Cur))
+            {
+                if (Cur->NodePosX <= UpstreamAnchorX)
+                {
+                    InvertedKept.Add(Cur);
+                }
+                else
+                {
+                    EffectiveAnchorX = FMath::Max(EffectiveAnchorX, Cur->NodePosX);
+                }
+            }
+            else if (bIsAnchored)
+            {
+                EffectiveAnchorX = FMath::Max(EffectiveAnchorX, Cur->NodePosX);
+            }
+
+            if (const int32* PrevBest = MaxAnchorX.Find(Cur))
+            {
+                if (EffectiveAnchorX <= *PrevBest && !InvertedKept.Contains(Cur))
+                {
+                    return;
+                }
+            }
+            MaxAnchorX.Add(Cur, EffectiveAnchorX);
+
+            OnStack.Add(Cur);
+            for (const UEdGraphPin* Pin : Cur->Pins)
+            {
+                if (!Pin || Pin->Direction != EGPD_Output || Pin->PinType.PinCategory != UEdGraphSchema_K2::PC_Exec)
+                {
+                    continue;
+                }
+                for (const UEdGraphPin* Linked : Pin->LinkedTo)
+                {
+                    UEdGraphNode* Next = Linked ? Linked->GetOwningNode() : nullptr;
+                    if (Next && FormSet.Contains(Next) && !OnStack.Contains(Next))
+                    {
+                        VisitExec(Next, EffectiveAnchorX);
+                    }
+                }
+            }
+            OnStack.Remove(Cur);
+        };
+        VisitExec(EntryNode, EntryNode->NodePosX);
+
+        if (InvertedKept.Num() > 0)
+        {
+            // Release every inverted Kept node and its downstream Kept exec chain in this form.
+            TArray<UEdGraphNode*> Open = InvertedKept.Array();
+            while (Open.Num() > 0)
+            {
+                UEdGraphNode* Cur = Open.Pop(EAllowShrinking::No);
+                if (!Cur || Cur == EntryNode || ReleasedKept.Contains(Cur))
+                {
+                    continue;
+                }
+                if (Transpiler.Kept.Contains(Cur))
+                {
+                    ReleasedKept.Add(Cur);
+                }
+                for (const UEdGraphPin* Pin : Cur->Pins)
+                {
+                    if (!Pin || Pin->Direction != EGPD_Output || Pin->PinType.PinCategory != UEdGraphSchema_K2::PC_Exec)
+                    {
+                        continue;
+                    }
+                    for (const UEdGraphPin* Linked : Pin->LinkedTo)
+                    {
+                        UEdGraphNode* Next = Linked ? Linked->GetOwningNode() : nullptr;
+                        if (Next && Next != EntryNode && FormSet.Contains(Next) &&
+                            Transpiler.Kept.Contains(Next) && !ReleasedKept.Contains(Next))
+                        {
+                            Open.Add(Next);
+                        }
+                    }
+                }
+            }
+            // Also release exclusive Kept pure inputs that only feed free or released nodes.
+            for (bool bGrew = true; bGrew;)
+            {
+                bGrew = false;
+                for (int32 Index = 1; Index < FormNodes[At].Num(); ++Index)
+                {
+                    UEdGraphNode* Node = FormNodes[At][Index];
+                    if (!Node || !Transpiler.Kept.Contains(Node) || ReleasedKept.Contains(Node))
+                    {
+                        continue;
+                    }
+                    bool bHasExec = false;
+                    bool bHasDataOut = false;
+                    bool bFeedsPinned = false;
+                    for (const UEdGraphPin* Pin : Node->Pins)
+                    {
+                        if (!Pin || Pin->bHidden)
+                        {
+                            continue;
+                        }
+                        if (Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_Exec)
+                        {
+                            bHasExec = true;
+                            break;
+                        }
+                        if (Pin->Direction == EGPD_Output)
+                        {
+                            for (const UEdGraphPin* Linked : Pin->LinkedTo)
+                            {
+                                UEdGraphNode* Consumer = Linked ? Linked->GetOwningNode() : nullptr;
+                                if (!Consumer)
+                                {
+                                    continue;
+                                }
+                                bHasDataOut = true;
+                                if (Transpiler.Kept.Contains(Consumer) && !ReleasedKept.Contains(Consumer))
+                                {
+                                    bFeedsPinned = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (bFeedsPinned)
+                        {
+                            break;
+                        }
+                    }
+                    if (!bHasExec && bHasDataOut && !bFeedsPinned)
+                    {
+                        ReleasedKept.Add(Node);
+                        bGrew = true;
+                    }
+                }
+            }
+        }
+    }
+
     TArray<UEdGraphNode*> ExistingFree;
     bool bPass0HasKept = false;
     for (int32 At = 0; At < FormNodes.Num(); ++At)
@@ -267,7 +429,7 @@ bool BuildForms(UBlueprint* Blueprint, const TArray<FSExpr>& Forms, const TArray
             for (int32 Index = 1; Index < FormNodes[At].Num(); ++Index)
             {
                 UEdGraphNode* Node = FormNodes[At][Index];
-                if (Transpiler.Kept.Contains(Node))
+                if (Transpiler.Kept.Contains(Node) && !ReleasedKept.Contains(Node))
                 {
                     bPass0HasKept = true;
                 }
@@ -286,6 +448,7 @@ bool BuildForms(UBlueprint* Blueprint, const TArray<FSExpr>& Forms, const TArray
         const FVector2D Spot = FreeSpot(Plan.Graph, Ignore);
         McpRuled::FParams ExistingParams;
         ExistingParams.bAllowMovingExisting = true;
+        ExistingParams.bRouteLongDataEdges = true;
         ExistingParams.bPreferSlideBeforePush = !bPass0HasKept;
         McpRuled::LayoutNodes(Plan.Graph, ExistingFree, &Spot, nullptr, &Ignore, ExistingParams);
     }

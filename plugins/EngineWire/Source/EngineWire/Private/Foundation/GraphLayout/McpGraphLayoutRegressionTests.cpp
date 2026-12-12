@@ -352,4 +352,93 @@ bool FMcpGraphLayoutRegressionTest::RunTest(const FString& Parameters)
 
     return true;
 }
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMcpLayoutStressTest, "EngineWire.Foundation.GraphLayout.MultiEventStress",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMcpLayoutStressTest::RunTest(const FString&)
+{
+    using namespace McpLayoutRegressionHelpers;
+    for (const int32 Events : {3, 6, 10})
+    {
+        UBlueprint* BP = MakeTestBlueprint(TEXT("LayoutStress"));
+        if (!BP || BP->UbergraphPages.IsEmpty()) { AddError(TEXT("Missing transient graph")); return false; }
+        UEdGraph* Graph = BP->UbergraphPages[0];
+        TArray<UEdGraphNode*> Free;
+        TArray<UEdGraphNode_Comment*> Comments;
+        for (int32 I = 0; I < Events; ++I)
+        {
+            const int32 Y = 3000 + I * 2200;
+            const FString Name = FString::Printf(TEXT("LayoutEvent%d"), I);
+            UEdGraphNode* Prev = MakeCustomEvent(Graph, *Name, 0, Y);
+            Free.Add(Prev);
+            for (int32 J = 0; J < 4; ++J)
+            {
+                const int32 X = 500 + 850 * J;
+                auto* Branch = MakeBranch(Graph, X, Y);
+                auto* Alternate = MakePrintCall(Graph, X, Y+900);
+                auto* Next = MakePrintCall(Graph, X+420, Y);
+                ConnectExec(Prev, UEdGraphSchema_K2::PN_Then, Branch);
+                ConnectExec(Branch, UEdGraphSchema_K2::PN_Else, Alternate);
+                ConnectExec(Branch, UEdGraphSchema_K2::PN_Then, Next);
+                Free.Add(Branch);
+                Free.Add(Alternate);
+                Free.Add(Next);
+                Prev = Next;
+                auto* Compare = NewObject<UK2Node_CallFunction>(Graph);
+                Compare->CreateNewGuid();
+                Compare->SetFromFunction(UKismetMathLibrary::StaticClass()->FindFunctionByName(TEXT("Greater_IntInt")));
+                Compare->NodePosX = X;
+                Compare->NodePosY = Y+220;
+                Graph->AddNode(Compare, false, false);
+                Compare->AllocateDefaultPins();
+                Compare->GetReturnValuePin()->MakeLinkTo(Branch->GetConditionPin());
+                Free.Add(Compare);
+                for (const FName Input : {FName(TEXT("A")), FName(TEXT("B"))})
+                {
+                    auto* Sum = MakePureAddInt(Graph, X-250, Y+(Input == TEXT("A") ? 430 : 650));
+                    Sum->FindPinChecked(TEXT("A"))->DefaultValue = FString::FromInt(I+J+1);
+                    Sum->GetReturnValuePin()->MakeLinkTo(Compare->FindPinChecked(Input));
+                    Free.Add(Sum);
+                }
+            }
+            Comments.Add(MakeCommentBox(Graph, *Name, -100, Y-100, 4000, 1500));
+        }
+        FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);
+        const auto Before = McpGraphLayoutDiag::BuildSemanticTopologyFingerprint(Graph);
+        McpRuled::FParams Options;
+        Options.bRouteLongDataEdges = true;
+        TArray<FIntPoint> Initial;
+        int32 InitialCount = 0;
+        const FVector2D Origin(0, 3000);
+        for (int32 Pass = 0; Pass < 10; ++Pass)
+        {
+            FString Failure;
+            const double Start = FPlatformTime::Seconds();
+            McpRuled::LayoutNodes(Graph, Free, &Origin, nullptr, nullptr, Options, &Failure);
+            const double Ms = (FPlatformTime::Seconds()-Start)*1000;
+            if (!Failure.IsEmpty()) { AddError(Failure); return false; }
+            const auto Quality = McpGraphLayoutDiag::AnalyzeGraphQuality(Graph);
+            AddInfo(FString::Printf(TEXT("events=%d nodes=%d comments=%d pass=%d ms=%.1f overlaps=%d execHits=%d dataHits=%d"),
+                Events, Graph->Nodes.Num(), Comments.Num(), Pass+1, Ms, Quality.NodeOverlapCount,
+                Quality.WireNodeCrossingCount, Quality.DataWireNodeCrossingCount));
+            TestEqual(TEXT("No overlaps"), Quality.NodeOverlapCount, 0);
+            TestEqual(TEXT("No dangling knots"), Quality.DanglingAutoKnotCount, 0);
+            TestTrue(TEXT("Topology preserved"), Before == McpGraphLayoutDiag::BuildSemanticTopologyFingerprint(Graph));
+            TArray<FIntPoint> Positions;
+            for (auto* Node : Free) { Positions.Emplace(Node->NodePosX, Node->NodePosY); }
+            for (auto* Box : Comments)
+            {
+                Positions.Emplace(Box->NodePosX, Box->NodePosY);
+                Positions.Emplace(Box->NodeWidth, Box->NodeHeight);
+            }
+            if (!Pass) { Initial = Positions; InitialCount = Graph->Nodes.Num(); }
+            TestTrue(TEXT("No position or comment drift"), Positions == Initial);
+            TestEqual(TEXT("No accumulating knots"), Graph->Nodes.Num(), InitialCount);
+        }
+        FKismetEditorUtilities::CompileBlueprint(BP);
+        TestTrue(TEXT("Compiled stress graph"), BP->Status == BS_UpToDate || BP->Status == BS_UpToDateWithWarnings);
+    }
+    return true;
+}
 #endif

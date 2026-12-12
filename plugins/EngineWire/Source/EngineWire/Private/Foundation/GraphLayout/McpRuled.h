@@ -85,8 +85,8 @@ struct FParams
     float RowGap = 96.0f;
     /** Least clear space between any two nodes. */
     float NodePad = 24.0f;
-    /** Clear space between two regions (events or functions not wired together). */
-    float RegionGap = 128.0f;
+    /** Clear space between two regions (events or functions not wired together). Sized so two commented regions keep ~100px of clear grid between boxes. */
+    float RegionGap = 224.0f;
     /** A row is broken before the node that would make it wider than this. */
     float MaxRowWidth = 6000.0f;
     /** Do not wrap a short trailing tail onto a new row if the remaining primary exec chain fits within this

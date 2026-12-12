@@ -1,4 +1,5 @@
 #include "Foundation/GraphLayout/McpGraphLayoutDiagnostics.h"
+#include "Foundation/GraphLayout/McpWireGeometry.h"
 
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
@@ -307,30 +308,6 @@ void CollectFoldedTargets(const UEdGraphPin* Pin, TSet<const UEdGraphPin*>& Seen
 bool BoxesOverlap(const FBox2D& A, const FBox2D& B)
 {
     return A.Min.X < B.Max.X && B.Min.X < A.Max.X && A.Min.Y < B.Max.Y && B.Min.Y < A.Max.Y;
-}
-
-bool SegmentIntersectsBox(const FVector2D& P0, const FVector2D& P1, const FBox2D& Box)
-{
-    const FVector2D D = P1 - P0;
-    double TMin = 0.0;
-    double TMax = 1.0;
-    const auto ClipAxis = [&](double Origin, double Delta, double MinB, double MaxB) -> bool
-    {
-        if (FMath::Abs(Delta) < 1e-6)
-        {
-            return Origin >= MinB && Origin <= MaxB;
-        }
-        double T0 = (MinB - Origin) / Delta;
-        double T1 = (MaxB - Origin) / Delta;
-        if (T0 > T1)
-        {
-            Swap(T0, T1);
-        }
-        TMin = FMath::Max(TMin, T0);
-        TMax = FMath::Min(TMax, T1);
-        return TMin <= TMax;
-    };
-    return ClipAxis(P0.X, D.X, Box.Min.X, Box.Max.X) && ClipAxis(P0.Y, D.Y, Box.Min.Y, Box.Max.Y);
 }
 
 FVector2D PinAnchorPoint(const UEdGraphNode& Node, const UEdGraphPin& Pin, const McpRuled::FShape& Shape)
@@ -1519,8 +1496,8 @@ FLayoutQualityReport AnalyzeGraphQuality(const UEdGraph* Graph,
                 }
 
                 int32 CrossedNodes = 0;
-                if (Length > 96.0)
                 {
+                    const McpWireGeometry::FWire Wire(FromPt, ToPt);
                     for (const UEdGraphNode* Obst : AllNodes)
                     {
                         if (Obst == From || Obst == To || Obst->IsA<UK2Node_Knot>())
@@ -1528,13 +1505,7 @@ FLayoutQualityReport AnalyzeGraphQuality(const UEdGraph* Graph,
                             continue;
                         }
                         const FBox2D& Raw = LocalBoxes[Obst];
-                        const FVector2D Margin(6.0, 6.0);
-                        if (Raw.GetSize().X <= 16.0 || Raw.GetSize().Y <= 16.0)
-                        {
-                            continue;
-                        }
-                        const FBox2D Shrunk(Raw.Min + Margin, Raw.Max - Margin);
-                        if (SegmentIntersectsBox(FromPt, ToPt, Shrunk))
+                        if (Wire.Crosses(Raw))
                         {
                             ++CrossedNodes;
                         }
