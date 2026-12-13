@@ -304,7 +304,7 @@ bool BuildForms(UBlueprint* Blueprint, const TArray<FSExpr>& Forms, const TArray
 
             if (const int32* PrevBest = MaxAnchorX.Find(Cur))
             {
-                if (EffectiveAnchorX <= *PrevBest && !InvertedKept.Contains(Cur))
+                if (EffectiveAnchorX <= *PrevBest)
                 {
                     return;
                 }

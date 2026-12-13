@@ -1875,26 +1875,26 @@ float LayoutNodes(UEdGraph* Graph, const TArray<UEdGraphNode*>& Free, const FVec
         }
         TArray<int32> Planned;
         Planned.Init(INDEX_NONE, Problem.Links.Num());
-        TArray<FVector2D> Reserved;
+        TArray<TPair<int32, FVector2D>> Reserved;
         for (int32 I = 0; I < Solution.Breaks.Num(); ++I)
         {
             const FRowBreak& Br = Solution.Breaks[I];
             Planned[Br.Link] = I;
-            Reserved.Add(Br.A);
-            if (!Br.bSingleKnot) { Reserved.Add(Br.B); }
+            Reserved.Emplace(Br.Link, Br.A);
+            if (!Br.bSingleKnot) { Reserved.Emplace(Br.Link, Br.B); }
         }
         TSet<int32> Removed;
         const FVector2D Pin(16, 0);
-        const auto Available = [&](FVector2D P)
+        const auto ClearOfObstacles = [&](FVector2D P)
         {
             const FVector2D Margin(21, 17);
             const FBox2D Box(P - Margin, P + Margin);
             for (const auto& Other : Obstacles) { if (Box.Intersect(Other)) { return false; } }
-            for (const auto& Q : Reserved)
-            {
-                if (FMath::Abs(P.X-Q.X) < 38 && FMath::Abs(P.Y-Q.Y) < 30) { return false; }
-            }
             return true;
+        };
+        const auto ReleaseReserved = [&](int32 OwnerLink)
+        {
+            Reserved.RemoveAll([OwnerLink](const TPair<int32, FVector2D>& Entry) { return Entry.Key == OwnerLink; });
         };
         int32 SearchBudget = 64;
         for (int32 E = 0; E < Problem.Links.Num(); ++E)
@@ -1907,6 +1907,17 @@ float LayoutNodes(UEdGraph* Graph, const TArray<UEdGraphNode*>& Free, const FVec
             const FShape& Src = Problem.Shapes[L.From];
             const FShape& Dst = Problem.Shapes[L.To];
             if (!Src.DataOut.IsValidIndex(L.FromPin) || !Dst.DataIn.IsValidIndex(L.ToPin)) { continue; }
+            const auto Available = [&](FVector2D P)
+            {
+                if (!ClearOfObstacles(P)) { return false; }
+                for (const auto& Entry : Reserved)
+                {
+                    if (Entry.Key == E) { continue; }
+                    const FVector2D& Q = Entry.Value;
+                    if (FMath::Abs(P.X-Q.X) < 38 && FMath::Abs(P.Y-Q.Y) < 30) { return false; }
+                }
+                return true;
+            };
             const FVector2D Start = Obstacles[L.From].Min + FVector2D(Src.Width, Src.DataOut[L.FromPin]);
             const FVector2D End = Obstacles[L.To].Min + FVector2D(0, Dst.DataIn[L.ToPin]);
             const auto Hits = [&](FVector2D A, FVector2D B)
@@ -1923,7 +1934,11 @@ float LayoutNodes(UEdGraph* Graph, const TArray<UEdGraphNode*>& Free, const FVec
             int32 Best = Hits(Start, End);
             if (!Best)
             {
-                if (bHasPlan) { Removed.Add(E); }
+                if (bHasPlan)
+                {
+                    ReleaseReserved(E);
+                    Removed.Add(E);
+                }
                 continue;
             }
             int32 Points = 0;
@@ -1945,8 +1960,14 @@ float LayoutNodes(UEdGraph* Graph, const TArray<UEdGraphNode*>& Free, const FVec
             {
                 const auto& Old = Solution.Breaks[IndexOfPlan];
                 const FVector2D A = Old.A.RoundToVector(), B = Old.B.RoundToVector();
-                Try(A,A);
-                if (!Old.bSingleKnot) { Try(B,B); Try(A,B); }
+                const bool bClearA = ClearOfObstacles(A);
+                if (bClearA) { Try(A,A); }
+                if (!Old.bSingleKnot)
+                {
+                    const bool bClearB = ClearOfObstacles(B);
+                    if (bClearB) { Try(B,B); }
+                    if (bClearA && bClearB) { Try(A,B); }
+                }
             }
             // Only search for a new detour if the old route still hits a node.
             if (Best && bUseCommentPartition && Params.bRouteLongDataEdges && SearchBudget > 0)
@@ -1982,11 +2003,20 @@ float LayoutNodes(UEdGraph* Graph, const TArray<UEdGraphNode*>& Free, const FVec
                     }
                 }
             }
-            if (Points == 0) { if (bHasPlan) { Removed.Add(E); } continue; }
+            if (Points == 0)
+            {
+                if (bHasPlan)
+                {
+                    ReleaseReserved(E);
+                    Removed.Add(E);
+                }
+                continue;
+            }
+            ReleaseReserved(E);
             if (bHasPlan) { Solution.Breaks[IndexOfPlan] = Pick; }
             else { Solution.Breaks.Add(Pick); }
-            Reserved.Add(Pick.A);
-            if (!Pick.bSingleKnot) { Reserved.Add(Pick.B); }
+            Reserved.Emplace(E, Pick.A);
+            if (!Pick.bSingleKnot) { Reserved.Emplace(E, Pick.B); }
         }
         Solution.Breaks.RemoveAll([&](const FRowBreak& Br) { return Removed.Contains(Br.Link); });
     }

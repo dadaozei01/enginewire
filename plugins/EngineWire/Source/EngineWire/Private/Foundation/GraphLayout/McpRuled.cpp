@@ -2398,7 +2398,6 @@ private:
                 }
             }
         }
-        // after the already placed execution body. Placing it beside the loop puts its terminal back inside it.
         // A function result reached from a loop's Completed (or an early exit sharing that result) belongs
         // after the already placed execution body. Placing it beside the loop puts its terminal back inside it.
         const FShape& FirstShape = P.Shapes[Start.Node];
