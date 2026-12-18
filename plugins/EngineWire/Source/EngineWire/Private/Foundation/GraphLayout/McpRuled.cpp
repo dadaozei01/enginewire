@@ -343,18 +343,8 @@ public:
                     if (bPrivate) { Result.Add(Wire.From, Pos[Wire.From] - Pos[Terminal]); }
                 }
             }
-            int32 ExecInCount = 0;
-            for (const int32 Link : In[Terminal])
-            {
-                if (P.Links[Link].bExec)
-                {
-                    ++ExecInCount;
-                }
-            }
-            // Only push shared multi-entry convergence returns to the region's far right/bottom.
-            // Single-entry early-exit ReturnNodes stay close to their owning branch instead of
-            // being flung to the bottom-right corner of the whole graph (cases 02-6, 02-7, 02-8).
-            if (ExecInCount >= 2)
+            const bool bPushToFarCorner = ShouldDeferTerminalToFarCorner(Terminal);
+            if (bPushToFarCorner)
             {
                 FVector2D Want = Pos[Terminal];
                 for (int32 Other = 0; Other < Count; ++Other)
@@ -395,9 +385,9 @@ public:
                 const float Output = Source.ExecOut.IsValidIndex(Wire.FromPin) ? Source.ExecOut[Wire.FromPin] : ExecLine(Source);
                 const FVector2D FromPt(Pos[Wire.From].X + Source.Width, Pos[Wire.From].Y + Output);
                 const FVector2D ToPt(Pos[Terminal].X, Pos[Terminal].Y + P.Shapes[Terminal].ExecIn);
-                // Prefer a 0-knot direct link whenever the real spline from FromPt to ToPt is unobstructed
-                // and flows forward (eliminates unnecessary reroutes on simple early returns).
-                bool bDirectClear = ToPt.X >= FromPt.X + 16.0;
+                // Prefer a 0-knot direct link for non-deferred single-entry returns whenever unobstructed.
+                // Multi-entry shared convergence / loop-completion terminals keep a consistent shared corridor.
+                bool bDirectClear = !bPushToFarCorner && ToPt.X >= FromPt.X + 16.0;
                 if (bDirectClear)
                 {
                     const McpWireGeometry::FWire DirectWire(FromPt, ToPt);
@@ -522,6 +512,71 @@ private:
     bool IsFree(int32 Node) const
     {
         return P.Free.IsValidIndex(Node) && P.Free[Node];
+    }
+
+    // Returns true only for shared multi-entry convergence returns (ExecInCount >= 2) or true
+    // loop-completion terminals (where the primary exec arm has >= 2 chained body nodes not ending
+    // at a ReturnNode). Single-entry early-exit ReturnNodes stay close to their owning Branch/IsValid.
+    bool ShouldDeferTerminalToFarCorner(int32 Terminal) const
+    {
+        int32 ExecInCount = 0;
+        for (const int32 Link : In[Terminal])
+        {
+            const FLink& Wire = P.Links[Link];
+            if (!Wire.bExec) { continue; }
+            ++ExecInCount;
+            if (ExecInCount >= 2)
+            {
+                return true;
+            }
+            if (Wire.FromPin > 0)
+            {
+                for (const int32 SibLink : Out[Wire.From])
+                {
+                    const FLink& Sib = P.Links[SibLink];
+                    if (Sib.bExec && Sib.FromPin == 0 && Sib.To != Terminal)
+                    {
+                        bool bBodyContinues = false;
+                        for (const int32 NextLink : Out[Sib.To])
+                        {
+                            if (P.Links[NextLink].bExec)
+                            {
+                                bBodyContinues = true;
+                                break;
+                            }
+                        }
+                        if (bBodyContinues)
+                        {
+                            int32 Cur = Sib.To;
+                            int32 Steps = 0;
+                            while (Steps < 64)
+                            {
+                                int32 NextExec = INDEX_NONE;
+                                for (const int32 OutL : Out[Cur])
+                                {
+                                    if (P.Links[OutL].bExec && P.Links[OutL].FromPin == 0)
+                                    {
+                                        NextExec = P.Links[OutL].To;
+                                        break;
+                                    }
+                                }
+                                if (NextExec == INDEX_NONE)
+                                {
+                                    if (P.Shapes[Cur].ExecOut.Num() > 0)
+                                    {
+                                        return true;
+                                    }
+                                    break;
+                                }
+                                Cur = NextExec;
+                                ++Steps;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return false;
     }
     float Width(int32 Node) const
     {
@@ -1156,6 +1211,9 @@ private:
                 return false;
             }
             // Reject if any node inside this locked comment box belongs to the active region or lies above Line.
+            // Also require at least one placed node inside the obstacle so pure synthetic/empty obstacles
+            // (not real comment boxes) remain immovable barriers.
+            int32 ContainedNodes = 0;
             for (int32 Node = 0; Node < Count; ++Node)
             {
                 if (!IsPlaced(Node) || InPart.Contains(Node))
@@ -1169,8 +1227,13 @@ private:
                     {
                         return false;
                     }
+                    ++ContainedNodes;
                     MoveRegions.Add(Region[Node]);
                 }
+            }
+            if (ContainedNodes == 0)
+            {
+                return false;
             }
             MoveLockedObstacles.Add(ObsIndex);
             Cut = FMath::Min(Cut, static_cast<float>(Obs.Min.Y));
@@ -2674,10 +2737,12 @@ private:
                 }
             }
         }
-        // A function result reached from a loop's Completed (or an early exit sharing that result) belongs
-        // after the already placed execution body. Placing it beside the loop puts its terminal back inside it.
+        // A function result reached from a loop's Completed (or a multi-entry shared return) belongs
+        // after the already placed execution body. Single-entry early-exit ReturnNodes stay close to
+        // their owning Branch/IsValid instead of being flung to the bottom-right corner (cases 02-6/7/8).
         const FShape& FirstShape = P.Shapes[Start.Node];
-        if (Start.bSide && FirstShape.ExecIn >= 0.0f && FirstShape.ExecOut.Num() == 0)
+        if (Start.bSide && FirstShape.ExecIn >= 0.0f && FirstShape.ExecOut.Num() == 0 &&
+            ShouldDeferTerminalToFarCorner(Start.Node))
         {
             TerminalRows.Add(Start.Node);
             for (int32 PlacedNode = 0; PlacedNode < Count; ++PlacedNode)

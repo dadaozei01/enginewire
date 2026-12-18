@@ -911,23 +911,26 @@ bool FMcpRuledTest::RunTest(const FString& Parameters)
     // with 0 reroute knots and never emits same-X vertical double-knot pairs (A.X == B.X).
     {
         FProblem EarlyExit;
-        // 0: Entry, 1: IsValid (2 exec outs), 2: MainReturn (0 exec outs), 3: EarlyReturn (0 exec outs)
+        // 0: Entry, 1: IsValid (DataIn=1, ExecOut=2), 2: MainStep (DataIn=1, ExecOut=1),
+        // 3: MainReturn (DataIn=1, ExecOut=0), 4: EarlyReturn (DataIn=0, ExecOut=0)
         FShape Entry = Event(180.0f);
-        FShape IsValid = Exec(180.0f, 96.0f, 2, 1);
-        FShape MainRet = Exec(160.0f, 72.0f, 0, 1);
-        FShape EarlyRet = Exec(160.0f, 72.0f, 0, 0);
-        EarlyExit.Shapes = {Entry, IsValid, MainRet, EarlyRet};
+        FShape IsValid = Exec(180.0f, 44.0f, 1, 2);
+        FShape MainStep = Exec(220.0f, 44.0f, 1, 1);
+        FShape MainRet = Exec(160.0f, 44.0f, 1, 0);
+        FShape EarlyRet = Exec(160.0f, 44.0f, 0, 0);
+        EarlyExit.Shapes = {Entry, IsValid, MainStep, MainRet, EarlyRet};
         EarlyExit.Links = {
             {0, 0, 1, 0, true},
             {1, 0, 2, 0, true},
-            {1, 1, 3, 0, true},
+            {2, 0, 3, 0, true},
+            {1, 1, 4, 0, true},
         };
-        EarlyExit.Free.Init(true, 4);
-        EarlyExit.Pos.Init(FVector2D::ZeroVector, 4);
+        EarlyExit.Free.Init(true, 5);
+        EarlyExit.Pos.Init(FVector2D::ZeroVector, 5);
         const FSolution Out = McpRuled::Solve(EarlyExit, Params);
         TestEqual(TEXT("simple early-exit return stays direct with 0 reroute knots"), Out.Breaks.Num(), 0);
-        TestTrue(TEXT("early-exit return stays near IsValid instead of flung far right"),
-            Out.Pos[3].X <= Out.Pos[2].X + 1.0);
+        TestTrue(TEXT("early-exit return stays near IsValid instead of flung past MainReturn"),
+            Out.Pos[4].X < Out.Pos[3].X);
         for (const McpRuled::FRowBreak& Br : Out.Breaks)
         {
             if (!Br.bSingleKnot)

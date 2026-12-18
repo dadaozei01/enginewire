@@ -1158,34 +1158,68 @@ float LayoutNodes(UEdGraph* Graph, const TArray<UEdGraphNode*>& Free, const FVec
     TMap<const UEdGraphNode*, FVector2D> OriginalPositions;
     TMap<const UEdGraphNode*, FBox2D> InitialNodeBoxes;
     // Release unlinked empty default events (e.g. disabled ghost EventTick / EventActorBeginOverlap)
-    // outside any comment box during incremental edits so they automatically step out of the way
-    // instead of pushing a real event's primary exec chain down by hundreds of pixels (case 05).
-    if (Params.bAllowMovingExisting && FreeSet.Num() > 0)
+    // outside any comment box during incremental edits ONLY when they actually sit close to a fixed
+    // anchor event wired to the free nodes (case 05), without disturbing preview node counts or
+    // unrelated regions (EW-001 / EW-008).
+    if (Params.bAllowMovingExisting && !Params.bPreviewOnly && FreeSet.Num() > 0)
     {
-        for (UEdGraphNode* Node : Graph->Nodes)
+        TArray<FVector2D> ActiveAnchorPositions;
+        for (UEdGraphNode* FreeNode : FreeSet)
         {
-            if (!Node || FreeSet.Contains(Node) || (Ignore && Ignore->Contains(Node)) || !IsEmptyDefaultEvent(Node))
+            if (!FreeNode) { continue; }
+            for (const UEdGraphPin* Pin : FreeNode->Pins)
             {
-                continue;
-            }
-            bool bInsideComment = false;
-            const FVector2D NodePt(Node->NodePosX, Node->NodePosY);
-            for (const UEdGraphNode* Other : Graph->Nodes)
-            {
-                if (const UEdGraphNode_Comment* Comment = Cast<UEdGraphNode_Comment>(Other))
+                if (!Pin) { continue; }
+                for (const UEdGraphPin* Linked : Pin->LinkedTo)
                 {
-                    const FBox2D CBox(FVector2D(Comment->NodePosX, Comment->NodePosY),
-                                      FVector2D(Comment->NodePosX + Comment->NodeWidth, Comment->NodePosY + Comment->NodeHeight));
-                    if (CBox.IsInsideOrOn(NodePt))
+                    UEdGraphNode* Neighbor = Linked ? Linked->GetOwningNode() : nullptr;
+                    if (Neighbor && !FreeSet.Contains(Neighbor) && (!Ignore || !Ignore->Contains(Neighbor)))
                     {
-                        bInsideComment = true;
-                        break;
+                        ActiveAnchorPositions.Emplace(Neighbor->NodePosX, Neighbor->NodePosY);
                     }
                 }
             }
-            if (!bInsideComment)
+        }
+        if (ActiveAnchorPositions.Num() > 0)
+        {
+            for (UEdGraphNode* Node : Graph->Nodes)
             {
-                FreeSet.Add(Node);
+                if (!Node || FreeSet.Contains(Node) || (Ignore && Ignore->Contains(Node)) || !IsEmptyDefaultEvent(Node))
+                {
+                    continue;
+                }
+                const FVector2D NodePt(Node->NodePosX, Node->NodePosY);
+                bool bNearActiveAnchor = false;
+                for (const FVector2D& AnchorPt : ActiveAnchorPositions)
+                {
+                    if (FMath::Abs(NodePt.Y - AnchorPt.Y) <= 220.0 && FMath::Abs(NodePt.X - AnchorPt.X) <= 400.0)
+                    {
+                        bNearActiveAnchor = true;
+                        break;
+                    }
+                }
+                if (!bNearActiveAnchor)
+                {
+                    continue;
+                }
+                bool bInsideComment = false;
+                for (const UEdGraphNode* Other : Graph->Nodes)
+                {
+                    if (const UEdGraphNode_Comment* Comment = Cast<UEdGraphNode_Comment>(Other))
+                    {
+                        const FBox2D CBox(FVector2D(Comment->NodePosX, Comment->NodePosY),
+                                          FVector2D(Comment->NodePosX + Comment->NodeWidth, Comment->NodePosY + Comment->NodeHeight));
+                        if (CBox.IsInsideOrOn(NodePt))
+                        {
+                            bInsideComment = true;
+                            break;
+                        }
+                    }
+                }
+                if (!bInsideComment)
+                {
+                    FreeSet.Add(Node);
+                }
             }
         }
     }
@@ -2441,7 +2475,8 @@ float LayoutNodes(UEdGraph* Graph, const TArray<UEdGraphNode*>& Free, const FVec
                 }
                 UEdGraphPin* UpPin = KIn->LinkedTo[0];
                 UEdGraphPin* DownPin = KOut->LinkedTo[0];
-                if (!UpPin || !DownPin || UpPin->GetOwningNode() == DownPin->GetOwningNode())
+                if (!UpPin || !DownPin || UpPin->GetOwningNode() == DownPin->GetOwningNode() ||
+                    UpPin->PinType.PinCategory == UEdGraphSchema_K2::PC_Exec)
                 {
                     continue;
                 }
