@@ -449,8 +449,66 @@ bool BuildForms(UBlueprint* Blueprint, const TArray<FSExpr>& Forms, const TArray
         McpRuled::FParams ExistingParams;
         ExistingParams.bAllowMovingExisting = true;
         ExistingParams.bRouteLongDataEdges = true;
+        ExistingParams.bProtectExistingComments = true;
         ExistingParams.bPreferSlideBeforePush = !bPass0HasKept;
-        McpRuled::LayoutNodes(Plan.Graph, ExistingFree, &Spot, nullptr, &Ignore, ExistingParams);
+        FString Pass0Failure;
+        const float NoneBottom = static_cast<float>(Spot.Y);
+        float Pass0Bottom = McpRuled::LayoutNodes(Plan.Graph, ExistingFree, &Spot, nullptr, &Ignore, ExistingParams, &Pass0Failure);
+        if (!Pass0Failure.IsEmpty() || Pass0Bottom <= -1e30f)
+        {
+            // Fallback 1: retry batch without long data-edge routing (keeps all primary node coordinates).
+            UE_LOG(LogTemp, Warning, TEXT("McpGraphCode::Write Pass 0 layout failed (%s); retrying without long data-edge routing."), *Pass0Failure);
+            ExistingParams.bRouteLongDataEdges = false;
+            Pass0Failure.Reset();
+            Pass0Bottom = McpRuled::LayoutNodes(Plan.Graph, ExistingFree, &Spot, nullptr, &Ignore, ExistingParams, &Pass0Failure);
+        }
+        if (!Pass0Failure.IsEmpty() || Pass0Bottom <= -1e30f)
+        {
+            // Fallback 2: lay out each existing-entry form individually so one tight event cannot leave all forms at (0,0).
+            UE_LOG(LogTemp, Warning, TEXT("McpGraphCode::Write Pass 0 retry failed (%s); falling back to per-form layout."), *Pass0Failure);
+            TSet<UEdGraphNode*> PendingPass0(ExistingFree);
+            for (int32 At = 0; At < FormNodes.Num(); ++At)
+            {
+                if (Plan.Entries[At] == nullptr)
+                {
+                    continue;
+                }
+                TArray<UEdGraphNode*> FormFree;
+                for (int32 Index = 1; Index < FormNodes[At].Num(); ++Index)
+                {
+                    UEdGraphNode* Node = FormNodes[At][Index];
+                    if (PendingPass0.Contains(Node))
+                    {
+                        FormFree.Add(Node);
+                        PendingPass0.Remove(Node);
+                    }
+                }
+                if (FormFree.Num() == 0)
+                {
+                    continue;
+                }
+                TSet<UEdGraphNode*> FormIgnore = Replaced;
+                FormIgnore.Append(Unplaced);
+                FormIgnore.Append(PendingPass0);
+                const FVector2D FormSpot = FreeSpot(Plan.Graph, FormIgnore);
+                FString FormFailure;
+                McpRuled::LayoutNodes(Plan.Graph, FormFree, &FormSpot, nullptr, &FormIgnore, ExistingParams, &FormFailure);
+                if (!FormFailure.IsEmpty())
+                {
+                    // Fallback 3: include the existing entry node itself so it can shift down with its rewritten body.
+                    TArray<UEdGraphNode*> WithEntry;
+                    WithEntry.Add(Plan.Entries[At]);
+                    WithEntry.Append(FormFree);
+                    FormFailure.Reset();
+                    McpRuled::LayoutNodes(Plan.Graph, WithEntry, &FormSpot, nullptr, &FormIgnore, ExistingParams, &FormFailure);
+                    if (!FormFailure.IsEmpty())
+                    {
+                        UE_LOG(LogTemp, Warning, TEXT("McpGraphCode::Write Pass 0 per-form fallback failed: %s"), *FormFailure);
+                    }
+                }
+            }
+        }
+        (void)NoneBottom;
     }
     // Pass 1: lay out each newly created event below the settled graph, ignoring later unplaced forms.
     TSet<UEdGraphNode*> Pass1SpotIgnore = Replaced;

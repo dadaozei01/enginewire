@@ -786,6 +786,49 @@ void LayoutAutoPlacedNodes(UBlueprint* Blueprint, const FBatchState& State,
         }
         UEdGraphNode* FromNode = FindBatchNode(Blueprint, Change.FromGuid);
         UEdGraphNode_Comment* FromComment = OwnerCommentOf(FromNode);
+        UEdGraphNode* ToNode = FindBatchNode(Blueprint, Change.ToGuid);
+        if (FromNode && ToNode && FromNode->GetGraph() == ToNode->GetGraph() &&
+            FreeNodes.Contains(FromNode) && !FreeNodes.Contains(ToNode) && !IsFixedAnchor(ToNode))
+        {
+            UEdGraphNode_Comment* ToComment = OwnerCommentOf(ToNode);
+            if (!ToComment || ToComment == FromComment)
+            {
+                // Release the downstream exec chain in the same comment when a replaced exec node
+                // plugs in before ToNode, so the replacement aligns level with ToNode instead of
+                // floating above and looping backward (case 02-2).
+                TArray<UEdGraphNode*> ReleaseOpen;
+                ReleaseOpen.Add(ToNode);
+                while (ReleaseOpen.Num() > 0)
+                {
+                    UEdGraphNode* Cur = ReleaseOpen.Pop(EAllowShrinking::No);
+                    if (!Cur || FreeNodes.Contains(Cur) || IsFixedAnchor(Cur))
+                    {
+                        continue;
+                    }
+                    UEdGraphNode_Comment* CurComment = OwnerCommentOf(Cur);
+                    if (CurComment && CurComment != FromComment)
+                    {
+                        continue;
+                    }
+                    FreeNodes.Add(Cur);
+                    for (const UEdGraphPin* Pin : Cur->Pins)
+                    {
+                        if (!Pin || Pin->Direction != EGPD_Output || Pin->PinType.PinCategory != UEdGraphSchema_K2::PC_Exec)
+                        {
+                            continue;
+                        }
+                        for (const UEdGraphPin* Linked : Pin->LinkedTo)
+                        {
+                            UEdGraphNode* Next = Linked ? Linked->GetOwningNode() : nullptr;
+                            if (Next && Next->GetGraph() == Cur->GetGraph() && !FreeNodes.Contains(Next))
+                            {
+                                ReleaseOpen.Add(Next);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         for (const FString& OldGuid : Change.ReplacedGuids)
         {
             UEdGraphNode* OldNode = FindBatchNode(Blueprint, OldGuid);

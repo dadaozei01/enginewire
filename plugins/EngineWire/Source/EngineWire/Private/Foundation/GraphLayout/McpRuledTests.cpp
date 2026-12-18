@@ -907,6 +907,78 @@ bool FMcpRuledTest::RunTest(const FString& Parameters)
         TestEqual(TEXT("unobstructed ~850px forward data wire stays direct with 0 reroute knots"),
             RoutedOut.Breaks.Num(), 0);
     }
+    // Case 02-7/02-8: single-entry early-exit ReturnNode stays close to its owning Branch/IsValid
+    // with 0 reroute knots and never emits same-X vertical double-knot pairs (A.X == B.X).
+    {
+        FProblem EarlyExit;
+        // 0: Entry, 1: IsValid (2 exec outs), 2: MainReturn (0 exec outs), 3: EarlyReturn (0 exec outs)
+        FShape Entry = Event(180.0f);
+        FShape IsValid = Exec(180.0f, 96.0f, 2, 1);
+        FShape MainRet = Exec(160.0f, 72.0f, 0, 1);
+        FShape EarlyRet = Exec(160.0f, 72.0f, 0, 0);
+        EarlyExit.Shapes = {Entry, IsValid, MainRet, EarlyRet};
+        EarlyExit.Links = {
+            {0, 0, 1, 0, true},
+            {1, 0, 2, 0, true},
+            {1, 1, 3, 0, true},
+        };
+        EarlyExit.Free.Init(true, 4);
+        EarlyExit.Pos.Init(FVector2D::ZeroVector, 4);
+        const FSolution Out = McpRuled::Solve(EarlyExit, Params);
+        TestEqual(TEXT("simple early-exit return stays direct with 0 reroute knots"), Out.Breaks.Num(), 0);
+        TestTrue(TEXT("early-exit return stays near IsValid instead of flung far right"),
+            Out.Pos[3].X <= Out.Pos[2].X + 1.0);
+        for (const McpRuled::FRowBreak& Br : Out.Breaks)
+        {
+            if (!Br.bSingleKnot)
+            {
+                TestFalse(TEXT("no same-X vertical double-knot pair"),
+                    FMath::IsNearlyEqual(Br.A.X, Br.B.X, 1.0) && FMath::Abs(Br.A.Y - Br.B.Y) > 1.0);
+            }
+        }
+    }
+    // Case 03 / 05: ForLoop -> Index+1 -> SharedPure(GetLocation) -> Lerp/Distance -> AddBox/SetExtent
+    // reserves horizontal corridor space so the shared pure subtree flows strictly forward (dx >= 0).
+    {
+        FProblem LoopShared;
+        // 0: Entry, 1: ForLoop (exec out + 1 data out), 2: AddBox (exec + 1 data in), 3: SetExtent (exec + 1 data in)
+        // 4: Index+1 (pure, 1 in, 1 out), 5: GetLoc (shared pure, 1 in, 1 out), 6: Lerp (pure, 1 in, 1 out), 7: Distance (pure, 1 in, 1 out)
+        FShape Entry = Event(180.0f);
+        FShape ForLoop = Exec(180.0f, 112.0f, 2, 0);
+        ForLoop.DataOut = {72.0f};
+        FShape AddBox = Exec(220.0f, 112.0f, 1, 1);
+        FShape SetExtent = Exec(200.0f, 96.0f, 1, 1);
+        FShape AddOne = Pure(1);
+        FShape GetLoc = Pure(1);
+        GetLoc.Width = 240.0f;
+        FShape Lerp = Pure(1);
+        FShape Distance = Pure(1);
+        LoopShared.Shapes = {Entry, ForLoop, AddBox, SetExtent, AddOne, GetLoc, Lerp, Distance};
+        LoopShared.Links = {
+            {0, 0, 1, 0, true},
+            {1, 0, 2, 0, true},
+            {2, 0, 3, 0, true},
+            {1, 0, 4, 0, false}, // ForLoop.Index -> Index+1
+            {4, 0, 5, 0, false}, // Index+1 -> GetLoc
+            {5, 0, 6, 0, false}, // GetLoc -> Lerp
+            {5, 0, 7, 0, false}, // GetLoc -> Distance
+            {6, 0, 2, 0, false}, // Lerp -> AddBox
+            {7, 0, 3, 0, false}, // Distance -> SetExtent
+        };
+        LoopShared.Free.Init(true, 8);
+        LoopShared.Pos.Init(FVector2D::ZeroVector, 8);
+        McpRuled::FParams CorridorParams = Params;
+        CorridorParams.bRouteLongDataEdges = true;
+        const FSolution Out = McpRuled::Solve(LoopShared, CorridorParams);
+        TestTrue(TEXT("Index+1 sits to the right of ForLoop"),
+            Out.Pos[4].X >= Out.Pos[1].X + LoopShared.Shapes[1].Width);
+        TestTrue(TEXT("GetLoc sits to the right of Index+1"),
+            Out.Pos[5].X >= Out.Pos[4].X + LoopShared.Shapes[4].Width);
+        TestTrue(TEXT("GetLoc feeds Lerp forward without backward cross-column wire"),
+            Out.Pos[6].X >= Out.Pos[5].X + LoopShared.Shapes[5].Width);
+        TestTrue(TEXT("GetLoc feeds Distance forward without backward cross-column wire"),
+            Out.Pos[7].X >= Out.Pos[5].X + LoopShared.Shapes[5].Width);
+    }
     return true;
 }
 #endif

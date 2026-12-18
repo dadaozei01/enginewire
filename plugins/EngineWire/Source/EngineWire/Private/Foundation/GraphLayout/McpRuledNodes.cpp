@@ -1157,6 +1157,38 @@ float LayoutNodes(UEdGraph* Graph, const TArray<UEdGraphNode*>& Free, const FVec
     TMap<const UEdGraphNode*, int32> Index;
     TMap<const UEdGraphNode*, FVector2D> OriginalPositions;
     TMap<const UEdGraphNode*, FBox2D> InitialNodeBoxes;
+    // Release unlinked empty default events (e.g. disabled ghost EventTick / EventActorBeginOverlap)
+    // outside any comment box during incremental edits so they automatically step out of the way
+    // instead of pushing a real event's primary exec chain down by hundreds of pixels (case 05).
+    if (Params.bAllowMovingExisting && FreeSet.Num() > 0)
+    {
+        for (UEdGraphNode* Node : Graph->Nodes)
+        {
+            if (!Node || FreeSet.Contains(Node) || (Ignore && Ignore->Contains(Node)) || !IsEmptyDefaultEvent(Node))
+            {
+                continue;
+            }
+            bool bInsideComment = false;
+            const FVector2D NodePt(Node->NodePosX, Node->NodePosY);
+            for (const UEdGraphNode* Other : Graph->Nodes)
+            {
+                if (const UEdGraphNode_Comment* Comment = Cast<UEdGraphNode_Comment>(Other))
+                {
+                    const FBox2D CBox(FVector2D(Comment->NodePosX, Comment->NodePosY),
+                                      FVector2D(Comment->NodePosX + Comment->NodeWidth, Comment->NodePosY + Comment->NodeHeight));
+                    if (CBox.IsInsideOrOn(NodePt))
+                    {
+                        bInsideComment = true;
+                        break;
+                    }
+                }
+            }
+            if (!bInsideComment)
+            {
+                FreeSet.Add(Node);
+            }
+        }
+    }
     FBox2D Fixed(ForceInit);
     bool bAnyFree = false;
     for (UEdGraphNode* Node : Graph->Nodes)
@@ -2068,11 +2100,19 @@ float LayoutNodes(UEdGraph* Graph, const TArray<UEdGraphNode*>& Free, const FVec
                 }
             }
         }
+        // Validate planned reroute knots individually: if a planned auto-knot overlaps any node or earlier
+        // knot, drop only that break (falling back to a direct wire) rather than discarding the entire layout
+        // and leaving all newly placed nodes stacked at (0,0).
         TSet<FString> RoutedPoints;
+        TArray<FRowBreak> ValidBreaks;
+        ValidBreaks.Reserve(Solution.Breaks.Num());
         for (const FRowBreak& Break : Solution.Breaks)
         {
             const int32 PointCount = Break.bSingleKnot ? 1 : 2;
             const FVector2D Points[2] = {Break.A, Break.B};
+            bool bBreakValid = true;
+            TArray<FBox2D> CandidateBoxes;
+            TArray<FString> CandidateKeys;
             for (int32 PointIndex = 0; PointIndex < PointCount; ++PointIndex)
             {
                 const FVector2D& Centre = Points[PointIndex];
@@ -2080,8 +2120,7 @@ float LayoutNodes(UEdGraph* Graph, const TArray<UEdGraphNode*>& Free, const FVec
                 // source-side knots stay distinct. Use rounded geometry, exactly as MakeKnot does.
                 const bool bLast = !Break.bSingleKnot && (PointIndex == 1);
                 const FString Key = RouteKey(Break, bLast, Centre);
-                if (RoutedPoints.Contains(Key)) { continue; }
-                RoutedPoints.Add(Key);
+                if (RoutedPoints.Contains(Key) || CandidateKeys.Contains(Key)) { continue; }
                 // MakeKnot rounds the top-left, using the same 32 by 24 footprint as ShapeAndPins.
                 const FVector2D At(FMath::RoundToInt(Centre.X - 16.0), FMath::RoundToInt(Centre.Y - 12.0));
                 const FBox2D KnotBox(At, At + FVector2D(32.0, 24.0));
@@ -2089,16 +2128,42 @@ float LayoutNodes(UEdGraph* Graph, const TArray<UEdGraphNode*>& Free, const FVec
                 {
                     if (Overlaps(KnotBox, Box))
                     {
-                        *OutFailure = FString::Printf(
-                            TEXT("A planned reroute at (%.0f,%.0f..%.0f,%.0f) overlaps (%.0f,%.0f..%.0f,%.0f)."),
-                            KnotBox.Min.X, KnotBox.Min.Y, KnotBox.Max.X, KnotBox.Max.Y,
-                            Box.Min.X, Box.Min.Y, Box.Max.X, Box.Max.Y);
-                        return NoneBottom;
+                        bBreakValid = false;
+                        break;
                     }
                 }
-                Boxes.Add(KnotBox);
+                if (bBreakValid)
+                {
+                    for (const FBox2D& Earlier : CandidateBoxes)
+                    {
+                        if (Overlaps(KnotBox, Earlier))
+                        {
+                            bBreakValid = false;
+                            break;
+                        }
+                    }
+                }
+                if (!bBreakValid)
+                {
+                    break;
+                }
+                CandidateKeys.Add(Key);
+                CandidateBoxes.Add(KnotBox);
+            }
+            if (bBreakValid)
+            {
+                for (const FString& Key : CandidateKeys)
+                {
+                    RoutedPoints.Add(Key);
+                }
+                for (const FBox2D& Box : CandidateBoxes)
+                {
+                    Boxes.Add(Box);
+                }
+                ValidBreaks.Add(Break);
             }
         }
+        Solution.Breaks = MoveTemp(ValidBreaks);
     }
     if (Params.bPreviewOnly)
     {
@@ -2282,6 +2347,137 @@ float LayoutNodes(UEdGraph* Graph, const TArray<UEdGraphNode*>& Free, const FVec
         {
             if (bNewStart) { OutAdded->Add(A); }
             if (bNewEnd) { OutAdded->Add(B); }
+        }
+    }
+    // Post-materialization pass: collapse redundant straight-through auto-knots (in-degree == 1,
+    // out-degree == 1) whenever removing the knot yields an unobstructed forward direct spline
+    // (eliminates collinear extra reroutes on blank corridors, case 02-3).
+    if (RoutedPoints.Num() > 0)
+    {
+        TArray<FBox2D> FinalNodeBoxes;
+        TArray<UEdGraphNode*> FinalNodes;
+        FinalNodeBoxes.Reserve(Nodes.Num());
+        FinalNodes.Reserve(Nodes.Num());
+        for (int32 NodeIdx = 0; NodeIdx < Nodes.Num(); ++NodeIdx)
+        {
+            if (Nodes[NodeIdx])
+            {
+                const FVector2D At(Nodes[NodeIdx]->NodePosX, Nodes[NodeIdx]->NodePosY);
+                FinalNodes.Add(Nodes[NodeIdx]);
+                FinalNodeBoxes.Emplace(At, At + FVector2D(Problem.Shapes[NodeIdx].Width, Problem.Shapes[NodeIdx].Height));
+            }
+        }
+        auto ApproxPinPoint = [&](const UEdGraphPin* Pin) -> FVector2D
+        {
+            const UEdGraphNode* Owner = Pin ? Pin->GetOwningNode() : nullptr;
+            if (!Owner)
+            {
+                return FVector2D::ZeroVector;
+            }
+            if (Owner->IsA<UK2Node_Knot>())
+            {
+                return FVector2D(Owner->NodePosX + 16.0, Owner->NodePosY + 12.0);
+            }
+            const int32* FoundIdx = Index.Find(Owner);
+            if (FoundIdx && Problem.Shapes.IsValidIndex(*FoundIdx))
+            {
+                const FShape& S = Problem.Shapes[*FoundIdx];
+                const double X = Owner->NodePosX + (Pin->Direction == EGPD_Output ? static_cast<double>(S.Width) : 0.0);
+                double Y = Owner->NodePosY + static_cast<double>(S.Height) * 0.5;
+                if (Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_Exec)
+                {
+                    if (Pin->Direction == EGPD_Input)
+                    {
+                        Y = Owner->NodePosY + S.ExecIn;
+                    }
+                    else
+                    {
+                        const int32 OutIdx = Pins[*FoundIdx].ExecOut.IndexOfByKey(const_cast<UEdGraphPin*>(Pin));
+                        if (OutIdx != INDEX_NONE && S.ExecOut.IsValidIndex(OutIdx))
+                        {
+                            Y = Owner->NodePosY + S.ExecOut[OutIdx];
+                        }
+                    }
+                }
+                else if (Pin->Direction == EGPD_Input)
+                {
+                    const int32 InIdx = Pins[*FoundIdx].DataIn.IndexOfByKey(const_cast<UEdGraphPin*>(Pin));
+                    if (InIdx != INDEX_NONE && S.DataIn.IsValidIndex(InIdx))
+                    {
+                        Y = Owner->NodePosY + S.DataIn[InIdx];
+                    }
+                }
+                else
+                {
+                    const int32 OutIdx = Pins[*FoundIdx].DataOut.IndexOfByKey(const_cast<UEdGraphPin*>(Pin));
+                    if (OutIdx != INDEX_NONE && S.DataOut.IsValidIndex(OutIdx))
+                    {
+                        Y = Owner->NodePosY + S.DataOut[OutIdx];
+                    }
+                }
+                return FVector2D(X, Y);
+            }
+            return FVector2D(Owner->NodePosX + (Pin->Direction == EGPD_Output ? 160.0 : 0.0), Owner->NodePosY + 32.0);
+        };
+
+        TArray<UK2Node_Knot*> MaterializedKnots;
+        RoutedPoints.GenerateValueArray(MaterializedKnots);
+        for (bool bCollapsed = true; bCollapsed;)
+        {
+            bCollapsed = false;
+            for (int32 KIdx = MaterializedKnots.Num() - 1; KIdx >= 0; --KIdx)
+            {
+                UK2Node_Knot* Knot = MaterializedKnots[KIdx];
+                if (!Knot || !Graph->Nodes.Contains(Knot))
+                {
+                    MaterializedKnots.RemoveAt(KIdx);
+                    continue;
+                }
+                UEdGraphPin* KIn = Knot->GetInputPin();
+                UEdGraphPin* KOut = Knot->GetOutputPin();
+                if (!KIn || !KOut || KIn->LinkedTo.Num() != 1 || KOut->LinkedTo.Num() != 1)
+                {
+                    continue;
+                }
+                UEdGraphPin* UpPin = KIn->LinkedTo[0];
+                UEdGraphPin* DownPin = KOut->LinkedTo[0];
+                if (!UpPin || !DownPin || UpPin->GetOwningNode() == DownPin->GetOwningNode())
+                {
+                    continue;
+                }
+                const FVector2D UpPt = ApproxPinPoint(UpPin);
+                const FVector2D DownPt = ApproxPinPoint(DownPin);
+                // Only collapse forward wires so intentional backward-loop reroutes stay intact.
+                if (DownPt.X < UpPt.X + 16.0)
+                {
+                    continue;
+                }
+                const McpWireGeometry::FWire DirectWire(UpPt, DownPt);
+                bool bClear = true;
+                for (int32 NIdx = 0; NIdx < FinalNodes.Num(); ++NIdx)
+                {
+                    if (FinalNodes[NIdx] == UpPin->GetOwningNode() || FinalNodes[NIdx] == DownPin->GetOwningNode())
+                    {
+                        continue;
+                    }
+                    if (DirectWire.Crosses(FinalNodeBoxes[NIdx].ExpandBy(4.0)))
+                    {
+                        bClear = false;
+                        break;
+                    }
+                }
+                if (bClear && EnsureConnected(UpPin, DownPin))
+                {
+                    Knot->BreakAllNodeLinks();
+                    Graph->RemoveNode(Knot);
+                    if (OutAdded)
+                    {
+                        OutAdded->Remove(Knot);
+                    }
+                    MaterializedKnots.RemoveAt(KIdx);
+                    bCollapsed = true;
+                }
+            }
         }
     }
     if (bUseCommentPartition)

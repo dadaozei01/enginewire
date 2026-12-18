@@ -343,34 +343,48 @@ public:
                     if (bPrivate) { Result.Add(Wire.From, Pos[Wire.From] - Pos[Terminal]); }
                 }
             }
-            FVector2D Want = Pos[Terminal];
-            for (int32 Other = 0; Other < Count; ++Other)
+            int32 ExecInCount = 0;
+            for (const int32 Link : In[Terminal])
             {
-                if (!Result.Nodes.Contains(Other) && Region[Other] == Region[Terminal] && !TerminalRows.Contains(Other))
+                if (P.Links[Link].bExec)
                 {
-                    Want.X = FMath::Max(Want.X, Pos[Other].X + P.Shapes[Other].Width + K.ExecGap);
-                    Want.Y = FMath::Max(Want.Y, Pos[Other].Y + P.Shapes[Other].Height + K.RowGap);
+                    ++ExecInCount;
                 }
             }
-            if (!Want.Equals(Pos[Terminal], 0.5))
+            // Only push shared multi-entry convergence returns to the region's far right/bottom.
+            // Single-entry early-exit ReturnNodes stay close to their owning branch instead of
+            // being flung to the bottom-right corner of the whole graph (cases 02-6, 02-7, 02-8).
+            if (ExecInCount >= 2)
             {
-                float TerminalPushLine = NoLine;
-                for (const int32 Link : In[Terminal])
+                FVector2D Want = Pos[Terminal];
+                for (int32 Other = 0; Other < Count; ++Other)
                 {
-                    const FLink& Wire = P.Links[Link];
-                    if (Wire.bExec)
+                    if (!Result.Nodes.Contains(Other) && Region[Other] == Region[Terminal] && !TerminalRows.Contains(Other))
                     {
-                        const float SourceLine = static_cast<float>(Pos[Wire.From].Y + ExecLine(P.Shapes[Wire.From]));
-                        TerminalPushLine = TerminalPushLine <= NoLine ? SourceLine : FMath::Min(TerminalPushLine, SourceLine);
+                        Want.X = FMath::Max(Want.X, Pos[Other].X + P.Shapes[Other].Width + K.ExecGap);
+                        Want.Y = FMath::Max(Want.Y, Pos[Other].Y + P.Shapes[Other].Height + K.RowGap);
                     }
                 }
-                for (const int32 ResultNode : Result.Nodes)
+                if (!Want.Equals(Pos[Terminal], 0.5))
                 {
-                    Done[ResultNode] = false;
-                    Settled.Remove(ResultNode);
+                    float TerminalPushLine = NoLine;
+                    for (const int32 Link : In[Terminal])
+                    {
+                        const FLink& Wire = P.Links[Link];
+                        if (Wire.bExec)
+                        {
+                            const float SourceLine = static_cast<float>(Pos[Wire.From].Y + ExecLine(P.Shapes[Wire.From]));
+                            TerminalPushLine = TerminalPushLine <= NoLine ? SourceLine : FMath::Min(TerminalPushLine, SourceLine);
+                        }
+                    }
+                    for (const int32 ResultNode : Result.Nodes)
+                    {
+                        Done[ResultNode] = false;
+                        Settled.Remove(ResultNode);
+                    }
+                    RebuildPlaced();
+                    PlaceBlock(Result, Want, false, TerminalPushLine, TerminalPushLine > NoLine);
                 }
-                RebuildPlaced();
-                PlaceBlock(Result, Want, false, TerminalPushLine, TerminalPushLine > NoLine);
             }
             TMap<int32, FVector2D> SourceExits;
             for (const int32 Link : In[Terminal])
@@ -379,13 +393,61 @@ public:
                 if (!Wire.bExec) { continue; }
                 const FShape& Source = P.Shapes[Wire.From];
                 const float Output = Source.ExecOut.IsValidIndex(Wire.FromPin) ? Source.ExecOut[Wire.FromPin] : ExecLine(Source);
+                const FVector2D FromPt(Pos[Wire.From].X + Source.Width, Pos[Wire.From].Y + Output);
+                const FVector2D ToPt(Pos[Terminal].X, Pos[Terminal].Y + P.Shapes[Terminal].ExecIn);
+                // Prefer a 0-knot direct link whenever the real spline from FromPt to ToPt is unobstructed
+                // and flows forward (eliminates unnecessary reroutes on simple early returns).
+                bool bDirectClear = ToPt.X >= FromPt.X + 16.0;
+                if (bDirectClear)
+                {
+                    const McpWireGeometry::FWire DirectWire(FromPt, ToPt);
+                    for (int32 Other = 0; Other < Count; ++Other)
+                    {
+                        if (Other == Wire.From || Other == Terminal || !IsPlaced(Other)) { continue; }
+                        if (DirectWire.Crosses(BoxAt(Other, Pos[Other]).ExpandBy(4.0)))
+                        {
+                            bDirectClear = false;
+                            break;
+                        }
+                    }
+                    if (bDirectClear)
+                    {
+                        for (const FBox2D& Obs : ObstacleAt)
+                        {
+                            if (Obs.bIsValid && DirectWire.Crosses(Obs))
+                            {
+                                bDirectClear = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (bDirectClear)
+                {
+                    continue;
+                }
                 const float X = Pos[Wire.From].X + Source.Width + K.DataGap * 0.5f;
                 FRowBreak Route;
                 Route.Link = Link;
                 const FVector2D* ExistingExit = SourceExits.Find(Wire.From);
-                Route.A = ExistingExit ? *ExistingExit : FVector2D(X, Pos[Wire.From].Y + Output);
-                SourceExits.Add(Wire.From, Route.A);
-                Route.B = FVector2D(X, Pos[Terminal].Y + P.Shapes[Terminal].ExecIn);
+                const FVector2D ExitA = ExistingExit ? *ExistingExit : FVector2D(X, Pos[Wire.From].Y + Output);
+                SourceExits.Add(Wire.From, ExitA);
+                const double TargetY = Pos[Terminal].Y + P.Shapes[Terminal].ExecIn;
+                // Never emit a vertical same-X double-knot pair (A.X == B.X, |A.Y - B.Y| > 0), which
+                // forces UE's horizontal Bezier tangents into an ugly reverse-S / Z kink.
+                const double MaxSafeBX = ToPt.X - FMath::Max(32.0, static_cast<double>(K.DataGap) * 0.5);
+                if (FMath::Abs(TargetY - ExitA.Y) > 1.0 && MaxSafeBX >= ExitA.X + 48.0)
+                {
+                    const double Stagger = FMath::Clamp(FMath::Abs(TargetY - ExitA.Y) * 0.25, 48.0, MaxSafeBX - ExitA.X);
+                    Route.A = ExitA;
+                    Route.B = FVector2D(ExitA.X + Stagger, TargetY);
+                }
+                else
+                {
+                    Route.bSingleKnot = true;
+                    Route.A = FVector2D(FMath::Min(static_cast<double>(X), FMath::Max(FromPt.X + 24.0, ToPt.X - 32.0)), TargetY);
+                    Route.B = Route.A;
+                }
                 Breaks.Add(Route);
             }
         }
@@ -1081,12 +1143,49 @@ private:
                 }
             }
         }
+        TSet<int32> MoveLockedObstacles;
+        const auto AddLockedObstacleToMove = [&](int32 ObsIndex) -> bool
+        {
+            if (MoveLockedObstacles.Contains(ObsIndex))
+            {
+                return true;
+            }
+            const FBox2D& Obs = ObstacleAt[ObsIndex];
+            if (!Obs.bIsValid || Obs.Min.Y <= Line)
+            {
+                return false;
+            }
+            // Reject if any node inside this locked comment box belongs to the active region or lies above Line.
+            for (int32 Node = 0; Node < Count; ++Node)
+            {
+                if (!IsPlaced(Node) || InPart.Contains(Node))
+                {
+                    continue;
+                }
+                const FBox2D NodeBox = BoxAt(Node, Pos[Node]);
+                if (Cross(NodeBox, Obs))
+                {
+                    if (Region[Node] == InRegion || NodeBox.Min.Y <= Line)
+                    {
+                        return false;
+                    }
+                    MoveRegions.Add(Region[Node]);
+                }
+            }
+            MoveLockedObstacles.Add(ObsIndex);
+            Cut = FMath::Min(Cut, static_cast<float>(Obs.Min.Y));
+            return true;
+        };
         for (int32 Index = 0; Index < ObstacleAt.Num(); ++Index)
         {
             const int32 Owner = P.ObstacleOwner.IsValidIndex(Index) ? P.ObstacleOwner[Index] : INDEX_NONE;
             if (Owner == INDEX_NONE && Cross(FBox2D(Extent.Min - FVector2D(K.RegionGap), Extent.Max + FVector2D(K.RegionGap)), ObstacleAt[Index]))
             {
-                return false;
+                if (!AddLockedObstacleToMove(Index))
+                {
+                    return false;
+                }
+                Down = FMath::Max(Down, static_cast<float>(Extent.Max.Y + K.RegionGap + 1.0f - ObstacleAt[Index].Min.Y));
             }
         }
         const FBox2D Grown(Extent.Min - FVector2D(K.RegionGap), Extent.Max + FVector2D(K.RegionGap));
@@ -1158,24 +1257,100 @@ private:
                         }
                     }
                 }
+                for (int32 ObsIndex = 0; ObsIndex < ObstacleAt.Num(); ++ObsIndex)
+                {
+                    const int32 Owner = P.ObstacleOwner.IsValidIndex(ObsIndex) ? P.ObstacleOwner[ObsIndex] : INDEX_NONE;
+                    if (Owner != INDEX_NONE || MoveLockedObstacles.Contains(ObsIndex) || !ObstacleAt[ObsIndex].bIsValid)
+                    {
+                        continue;
+                    }
+                    if (!Cross(Before, ObstacleAt[ObsIndex]) && Cross(NearRegion, ObstacleAt[ObsIndex]))
+                    {
+                        if (!AddLockedObstacleToMove(ObsIndex))
+                        {
+                            return false;
+                        }
+                    }
+                }
             }
-            if (Hit == INDEX_NONE)
+            // Also cascade any locked obstacle being pushed into lower locked obstacles or lower regions.
+            bool bCascadedObs = false;
+            TArray<int32> ObsSnapshot = MoveLockedObstacles.Array();
+            for (const int32 ObsIndex : ObsSnapshot)
+            {
+                const FBox2D BeforeObs = ObstacleAt[ObsIndex];
+                const FBox2D AfterObs = BeforeObs.ShiftBy(FVector2D(0.0f, Down));
+                const FBox2D NearObs(AfterObs.Min - FVector2D(K.RegionGap), AfterObs.Max + FVector2D(K.RegionGap));
+                for (int32 OtherObs = 0; OtherObs < ObstacleAt.Num(); ++OtherObs)
+                {
+                    const int32 Owner = P.ObstacleOwner.IsValidIndex(OtherObs) ? P.ObstacleOwner[OtherObs] : INDEX_NONE;
+                    if (Owner != INDEX_NONE || MoveLockedObstacles.Contains(OtherObs) || !ObstacleAt[OtherObs].bIsValid)
+                    {
+                        continue;
+                    }
+                    if (Cross(NearObs, ObstacleAt[OtherObs]))
+                    {
+                        if (!AddLockedObstacleToMove(OtherObs))
+                        {
+                            return false;
+                        }
+                        bCascadedObs = true;
+                    }
+                }
+                for (const TPair<int32, FBox2D>& OtherReg : RegionBox)
+                {
+                    if (OtherReg.Key == InRegion || MoveRegions.Contains(OtherReg.Key))
+                    {
+                        continue;
+                    }
+                    if (Cross(NearObs, OtherReg.Value))
+                    {
+                        if (OtherReg.Value.Min.Y < Cut)
+                        {
+                            return false;
+                        }
+                        MoveRegions.Add(OtherReg.Key);
+                        bCascadedObs = true;
+                    }
+                }
+            }
+            if (Hit == INDEX_NONE && !bCascadedObs)
             {
                 break;
             }
-            const FBox2D* HitRegion = RegionBox.Find(Region[Hit]);
-            if (Region[Hit] == InRegion || !HitRegion || HitRegion->Min.Y < Cut || Round == 63)
+            if (Hit != INDEX_NONE)
+            {
+                const FBox2D* HitRegion = RegionBox.Find(Region[Hit]);
+                if (Region[Hit] == InRegion || !HitRegion || HitRegion->Min.Y < Cut || Round == 63)
+                {
+                    return false;
+                }
+                MoveRegions.Add(Region[Hit]);
+            }
+            else if (Round == 63)
             {
                 return false;
             }
-            MoveRegions.Add(Region[Hit]);
         }
         TSet<int32> Moved;
         for (int32 Node = 0; Node < Count; ++Node)
         {
             if (Moves(Node))
             {
-                if (IsInsideLockedObstacle(Node))
+                // Allow moving a node inside a locked obstacle only if that entire locked obstacle moves with it.
+                bool bInsideUnmovedLockedObs = false;
+                const FBox2D NodeBox = BoxAt(Node, Pos[Node]);
+                for (int32 ObsIndex = 0; ObsIndex < ObstacleAt.Num(); ++ObsIndex)
+                {
+                    const int32 Owner = P.ObstacleOwner.IsValidIndex(ObsIndex) ? P.ObstacleOwner[ObsIndex] : INDEX_NONE;
+                    if (Owner == INDEX_NONE && !MoveLockedObstacles.Contains(ObsIndex) && ObstacleAt[ObsIndex].bIsValid &&
+                        Cross(NodeBox, ObstacleAt[ObsIndex]))
+                    {
+                        bInsideUnmovedLockedObs = true;
+                        break;
+                    }
+                }
+                if (bInsideUnmovedLockedObs)
                 {
                     return false;
                 }
@@ -1189,7 +1364,7 @@ private:
         for (int32 Index = 0; Index < ObstacleAt.Num(); ++Index)
         {
             const int32 Owner = P.ObstacleOwner.IsValidIndex(Index) ? P.ObstacleOwner[Index] : INDEX_NONE;
-            if (Moved.Contains(Owner))
+            if (Moved.Contains(Owner) || MoveLockedObstacles.Contains(Index))
             {
                 ObstacleAt[Index] = ObstacleAt[Index].ShiftBy(FVector2D(0.0f, Down));
             }
@@ -2045,15 +2220,81 @@ private:
             }
             // Data computed from an exec node's output (loop Index, spawned Actor, ...), directly or transitively,
             // must follow that producer so it never lands to the left of the loop/exec node.
+            // When an input comes from a deferred SharedPure node whose own upstream chain depends on an earlier
+            // exec node in this row (e.g. For Loop.Index -> +1 -> Get Location -> Lerp/Distance -> AddBox, or
+            // SetHealth -> - -> ToFloat -> / -> * -> Round -> Clamp -> Branch/ForLoop), reserve horizontal corridor
+            // width for that shared pure subtree so it flows strictly left-to-right with 0 backward wires (cases 03 & 05).
+            auto ComputeSharedPureWidth = [&](int32 RootShared, auto&& Self) -> float
+            {
+                TFunction<float(int32, TSet<int32>&)> Dfs = [&](int32 Cur, TSet<int32>& Visited) -> float
+                {
+                    if (Visited.Contains(Cur) || IsExecShape(P.Shapes[Cur]))
+                    {
+                        return 0.0f;
+                    }
+                    Visited.Add(Cur);
+                    float MaxUp = 0.0f;
+                    for (const int32 InEdge : In[Cur])
+                    {
+                        const FLink& L = P.Links[InEdge];
+                        if (L.bExec || L.bDelegate || IsExecShape(P.Shapes[L.From]) || !IsFree(L.From))
+                        {
+                            continue;
+                        }
+                        MaxUp = FMath::Max(MaxUp, Dfs(L.From, Visited));
+                    }
+                    return Width(Cur) + (MaxUp > 0.0f ? (K.DataGap + MaxUp) : 0.0f);
+                };
+                TSet<int32> Visited;
+                return Dfs(RootShared, Visited);
+            };
             for (int32 DataIndex = 0; DataIndex < Data.Nodes.Num(); ++DataIndex)
             {
-                for (const int32 ExecProd : TransitiveExecProducers[Data.Nodes[DataIndex]])
+                const int32 DataNode = Data.Nodes[DataIndex];
+                for (const int32 ExecProd : TransitiveExecProducers[DataNode])
                 {
                     const int32 Producer = Part.Nodes.Find(ExecProd);
                     if (Producer != INDEX_NONE)
                     {
                         X = FMath::Max(X, static_cast<float>(Part.At[Producer].X + P.Shapes[ExecProd].Width +
                             K.DataGap - Data.At[DataIndex].X));
+                    }
+                }
+                for (const int32 InEdge : In[DataNode])
+                {
+                    const FLink& Feed = P.Links[InEdge];
+                    if (Feed.bExec || Feed.bDelegate || !SharedPure[Feed.From] || Done[Feed.From])
+                    {
+                        continue;
+                    }
+                    const float SubW = ComputeSharedPureWidth(Feed.From, ComputeSharedPureWidth);
+                    for (const int32 ExecProd : TransitiveExecProducers[Feed.From])
+                    {
+                        const int32 Producer = Part.Nodes.Find(ExecProd);
+                        if (Producer != INDEX_NONE)
+                        {
+                            X = FMath::Max(X, static_cast<float>(Part.At[Producer].X + P.Shapes[ExecProd].Width +
+                                K.DataGap + SubW + K.DataGap - Data.At[DataIndex].X));
+                        }
+                    }
+                }
+            }
+            // Also check direct SharedPure inputs wired into the current exec node itself.
+            for (const int32 InEdge : In[Node])
+            {
+                const FLink& Feed = P.Links[InEdge];
+                if (Feed.bExec || Feed.bDelegate || !SharedPure[Feed.From] || Done[Feed.From])
+                {
+                    continue;
+                }
+                const float SubW = ComputeSharedPureWidth(Feed.From, ComputeSharedPureWidth);
+                for (const int32 ExecProd : TransitiveExecProducers[Feed.From])
+                {
+                    const int32 Producer = Part.Nodes.Find(ExecProd);
+                    if (Producer != INDEX_NONE)
+                    {
+                        X = FMath::Max(X, static_cast<float>(Part.At[Producer].X + P.Shapes[ExecProd].Width +
+                            K.DataGap + SubW + K.DataGap));
                     }
                 }
             }
@@ -2321,26 +2562,61 @@ private:
         // against its world position too. An explicit row break is allowed to wrap back to the left.
         if (!Start.bBreak)
         {
+            auto ComputeSharedPureWidthWorld = [&](int32 RootShared) -> float
+            {
+                TFunction<float(int32, TSet<int32>&)> Dfs = [&](int32 Cur, TSet<int32>& Visited) -> float
+                {
+                    if (Visited.Contains(Cur) || IsExecShape(P.Shapes[Cur]))
+                    {
+                        return 0.0f;
+                    }
+                    Visited.Add(Cur);
+                    float MaxUp = 0.0f;
+                    for (const int32 InEdge : In[Cur])
+                    {
+                        const FLink& L = P.Links[InEdge];
+                        if (L.bExec || L.bDelegate || IsExecShape(P.Shapes[L.From]) || !IsFree(L.From))
+                        {
+                            continue;
+                        }
+                        MaxUp = FMath::Max(MaxUp, Dfs(L.From, Visited));
+                    }
+                    return Width(Cur) + (MaxUp > 0.0f ? (K.DataGap + MaxUp) : 0.0f);
+                };
+                TSet<int32> Visited;
+                return Dfs(RootShared, Visited);
+            };
             for (int32 PartIndex = 0; PartIndex < Part.Nodes.Num(); ++PartIndex)
             {
                 const int32 DataNode = Part.Nodes[PartIndex];
-                if (IsExecShape(P.Shapes[DataNode])) { continue; }
                 for (const int32 Link : In[DataNode])
                 {
                     const FLink& Incoming = P.Links[Link];
-                    if (!Incoming.bExec && Done[Incoming.From] && !Part.Nodes.Contains(Incoming.From) &&
+                    if (Incoming.bExec || Incoming.bDelegate) { continue; }
+                    if (!IsExecShape(P.Shapes[DataNode]) && Done[Incoming.From] && !Part.Nodes.Contains(Incoming.From) &&
                         IsExecShape(P.Shapes[Incoming.From]))
                     {
                         Want.X = FMath::Max(Want.X, Pos[Incoming.From].X + P.Shapes[Incoming.From].Width +
                             K.DataGap - Part.At[PartIndex].X);
                     }
+                    else if (SharedPure[Incoming.From] && !Done[Incoming.From])
+                    {
+                        const float SubW = ComputeSharedPureWidthWorld(Incoming.From);
+                        for (const int32 ExecProd : TransitiveExecProducers[Incoming.From])
+                        {
+                            if (IsPlaced(ExecProd) && !Part.Nodes.Contains(ExecProd))
+                            {
+                                Want.X = FMath::Max(Want.X, Pos[ExecProd].X + P.Shapes[ExecProd].Width +
+                                    K.DataGap + SubW + K.DataGap - Part.At[PartIndex].X);
+                            }
+                        }
+                    }
                 }
             }
-            // A row continuing directly from a fixed/placed upstream node (including a deferred diamond merge)
+            // Any non-break row (including a side branch merging into a shared downstream node like case 02-6)
             // must sit to the right of all already-placed in-region exec predecessors so every merging branch
-            // flows forward, keep its left-side pure data inputs horizontally clear of those predecessors
-            // whenever they overlap vertically, and keep pure data branches from overhanging behind a fixed entry/event's left edge.
-            if (Start.Link != INDEX_NONE && !Start.bSide)
+            // flows forward without leftward diagonal backtracking.
+            if (Start.Link != INDEX_NONE)
             {
                 const int32 UpstreamNode = P.Links[Start.Link].From;
                 TArray<int32> ExecPreds;
@@ -2626,19 +2902,54 @@ private:
                 }
             }
             double WantX = MinConsumerX - K.DataGap - Width(Node);
-            for (const int32 ExecProd : TransitiveExecProducers[Node])
-            {
-                if (IsPlaced(ExecProd))
-                {
-                    WantX = FMath::Max(WantX, Pos[ExecProd].X + P.Shapes[ExecProd].Width + K.DataGap);
-                }
-            }
-
             FPart Part;
             Done[Node] = true;
             Part.Add(Node, FVector2D::ZeroVector);
             Feeds(Node, FVector2D::ZeroVector, Part);
+            // Constrain EVERY node in the expanded pure subtree (not just the root shared node) to sit
+            // to the right of any placed exec producer it depends on (fixes cases 03 & 05 leftward backtracking).
+            for (int32 PartIdx = 0; PartIdx < Part.Nodes.Num(); ++PartIdx)
+            {
+                const int32 PartNode = Part.Nodes[PartIdx];
+                for (const int32 ExecProd : TransitiveExecProducers[PartNode])
+                {
+                    if (IsPlaced(ExecProd))
+                    {
+                        WantX = FMath::Max(WantX, Pos[ExecProd].X + P.Shapes[ExecProd].Width + K.DataGap - Part.At[PartIdx].X);
+                    }
+                }
+                for (const int32 InLink : In[PartNode])
+                {
+                    const FLink& Incoming = P.Links[InLink];
+                    if (!Incoming.bExec && !Incoming.bDelegate && IsPlaced(Incoming.From) &&
+                        !Part.Nodes.Contains(Incoming.From) && IsExecShape(P.Shapes[Incoming.From]))
+                    {
+                        WantX = FMath::Max(WantX, Pos[Incoming.From].X + P.Shapes[Incoming.From].Width + K.DataGap - Part.At[PartIdx].X);
+                    }
+                }
+            }
             double WantY = MedianY;
+            // Detect single-band / single-branch exclusive shared pure nodes (e.g., `Length` read only by
+            // the `then` branch in case 05): allow cohesive downward push so they stay under their own
+            // branch instead of sinking below a sibling `else` branch and wiring upward across it.
+            double MinConsTop = TNumericLimits<double>::Max();
+            double MaxConsTop = -TNumericLimits<double>::Max();
+            double MaxConsBottom = -TNumericLimits<double>::Max();
+            for (const int32 Link : Out[Node])
+            {
+                const FLink& Each = P.Links[Link];
+                if (Each.bExec || Each.bDelegate || Each.To == Node || !IsPlaced(Each.To)) { continue; }
+                MinConsTop = FMath::Min(MinConsTop, Pos[Each.To].Y);
+                MaxConsTop = FMath::Max(MaxConsTop, Pos[Each.To].Y);
+                MaxConsBottom = FMath::Max(MaxConsBottom, Pos[Each.To].Y + P.Shapes[Each.To].Height);
+            }
+            const bool bSingleBandShared = (MinConsTop < MaxConsTop + 1.0) && ((MaxConsTop - MinConsTop) <= 180.0);
+            float SharedPushLine = NoLine;
+            if (bSingleBandShared && K.bAllowMovingExisting)
+            {
+                SharedPushLine = static_cast<float>(MinConsTop);
+                WantY = FMath::Max(WantY, MaxConsBottom + K.LaneGap);
+            }
             // Wide fan-outs get a common horizontal lane below their readers. Keep
             // independent event rows separate and leave short local expressions alone.
             if (K.bRouteLongDataEdges && ConsumerXY.Num() >= 3)
@@ -2703,7 +3014,7 @@ private:
                 }
                 if (!bHitBreak) { break; }
             }
-            PlaceBlock(Part, FVector2D(WantX, WantY), false, NoLine);
+            PlaceBlock(Part, FVector2D(WantX, WantY), false, SharedPushLine, bSingleBandShared && K.bAllowMovingExisting);
         }
     }
 
@@ -2821,7 +3132,10 @@ private:
             }
         }
 
-        const FVector2D At = PlaceBlock(Part, Want, false, Line);
+        // When local search failed beside a fixed reader (e.g., an 8-node pure subtree beside Spawn System Attached
+        // inside a comment box), use cohesive push so lower unrelated comment boxes/events shift down as rigid
+        // bodies instead of dropping the new pure tree to the very bottom of the graph.
+        const FVector2D At = PlaceBlock(Part, Want, false, Line, bBeside && K.bAllowMovingExisting);
         if (!bBeside)
         {
             NextRootY = FMath::Max(NextRootY, static_cast<float>(Bounds(P, Part).Max.Y + At.Y + K.RowGap));
